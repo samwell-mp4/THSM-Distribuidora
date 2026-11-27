@@ -757,7 +757,7 @@ export async function executeQuery(queryDesc) {
     }
 
     if (action === 'upsert') {
-      const inputValues = args.values;
+      let inputValues = args.values;
       const options = args.options || {};
       const isArray = Array.isArray(inputValues);
       let rows = isArray ? inputValues : [inputValues];

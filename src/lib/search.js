@@ -162,21 +162,19 @@ export const KNOWN_MG_CITIES = new Set([
   'patos de minas', 'pouso alegre', 'araguari', 'passos', 'uberaba', 'itauna',
   'para de minas', 'ouro preto', 'mariana', 'congonhas', 'conselheiro lafaiete',
   'barbacena', 'sao joao del rei', 'curvelo', 'diamantina', 'joao monlevade',
-  'timoteo', 'coronel fabriciano', 'geral', 'sem cidade', 'sem rota',
-  'personalizado', 'todas', 'todas as cidades', 'sem rota'
+  'timoteo', 'coronel fabriciano'
 ])
 
-export function isCityOrGeneric(name, extraCities = []) {
+export function isCityOrGeneric(name) {
   if (!name || typeof name !== 'string') return true
   const clean = normalizeSearch(name)
-  if (!clean || clean === 'geral' || clean === 'sem rota' || clean === 'sem cidade' || clean === 'todas' || clean === 'personalizado') return true
-  if (KNOWN_MG_CITIES.has(clean)) return true
-  if (Array.isArray(extraCities)) {
-    for (const ec of extraCities) {
-      if (ec && normalizeSearch(ec) === clean) return true
-    }
-  }
-  return false
+  if (!clean) return true
+  const genericPlaceholders = new Set([
+    'geral', 'sem rota', 'sem_rota', 'sem cidade', 'sem_cidade',
+    'todas', 'todas as cidades', 'todas as rotas', 'personalizado',
+    'null', 'undefined', 'nenhuma', 'nenhum', 'padrao', 'padrão'
+  ])
+  return genericPlaceholders.has(clean)
 }
 
 

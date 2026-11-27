@@ -1245,7 +1245,22 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   const [editContactCity, setEditContactCity] = useState('')
   const [rotaContactModal, setRotaContactModal] = useState(null)
   const [showRestoreRota, setShowRestoreRota] = useState(null)
-  const [customRotas, setCustomRotas] = useState(() => LS.get(STORAGE_CUSTOM_ROTAS, []))
+  const [customRotas, setCustomRotas] = useState(() => {
+    const raw = LS.get(STORAGE_CUSTOM_ROTAS, [])
+    const list = Array.isArray(raw) ? [...raw] : []
+    const hasSaoJoao = list.some(cr => {
+      const n = normalizeSearch(cr?.rota || '')
+      return n === 'sao joao' || n === 'sao joao del rei' || n.includes('sao joao')
+    })
+    if (!hasSaoJoao) {
+      list.push({
+        id: 'cr-sao-joao',
+        rota: 'São João',
+        cidades: [{ cidade: 'São João Del Rei', contatos: [] }]
+      })
+    }
+    return list
+  })
   const [rotaEdits, setRotaEdits] = useState(() => LS.get('thsm_rota_edits', []))
   const [kits, setKits] = useState(() => LS.get('thsm_kits', []))
   const [showKitModal, setShowKitModal] = useState(false)
@@ -1865,7 +1880,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
       }
 
       // Background persistence (User, Order, Financial, Webhook)
-      (async () => {
+      ;(async () => {
         try {
           const mergedEndereco = {
             ...(existingUser?.endereco || {}),
@@ -3265,8 +3280,8 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     const nome = window.prompt('Digite o nome da nova rota (etiqueta):', nomeSugerido)
     if (!nome || !nome.trim()) return null
     const trimmed = nome.trim()
-    if (isCityOrGeneric(trimmed, cidadesOrders)) {
-      alert(`"${trimmed}" é o nome de uma cidade. Por favor, utilize um nome de etiqueta de rota (ex: Rota 1, Rota Centro, Rota Terça, etc.).`)
+    if (isCityOrGeneric(trimmed)) {
+      alert(`"${trimmed}" é um termo genérico inválido. Por favor, utilize um nome de rota válido.`)
       return null
     }
     setCustomRotas(prev => {
@@ -4217,24 +4232,53 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   const rotasAgrupadas = useMemo(() => {
     const groups = {}
     rotas.forEach(r => {
-      const rotaKey = (r.rota && !isCityOrGeneric(r.rota, cidadesOrders)) ? r.rota.trim() : 'Sem rota'
-      if (!groups[rotaKey]) groups[rotaKey] = { rota: rotaKey, cidades: {}, total: 0 }
+      const rotaKey = (r.rota && !isCityOrGeneric(r.rota)) ? r.rota.trim() : 'Sem rota'
+      if (!groups[rotaKey]) {
+        groups[rotaKey] = { rota: rotaKey, cidades: {}, total: 0 }
+      }
       const cidadeKey = r.cidade || 'Sem cidade'
-      if (!groups[rotaKey].cidades[cidadeKey]) groups[rotaKey].cidades[cidadeKey] = { cidade: cidadeKey, contatos: [] }
+      if (!groups[rotaKey].cidades[cidadeKey]) {
+        groups[rotaKey].cidades[cidadeKey] = { cidade: cidadeKey, contatos: [] }
+      }
       groups[rotaKey].cidades[cidadeKey].contatos.push(r)
       groups[rotaKey].total++
     })
     customRotas.forEach(cr => {
       const rotaKey = cr.rota
-      if (!groups[rotaKey]) groups[rotaKey] = { rota: rotaKey, cidades: {}, total: 0, _custom: true }
-      (cr.cidades || []).forEach(c => {
+      if (!rotaKey) return
+      if (!groups[rotaKey]) {
+        groups[rotaKey] = { rota: rotaKey, cidades: {}, total: 0, _custom: true }
+      }
+      const cidadesList = Array.isArray(cr.cidades) ? cr.cidades : []
+      cidadesList.forEach(c => {
         const cidadeKey = c.cidade || 'Sem cidade'
-        if (!groups[rotaKey].cidades[cidadeKey]) groups[rotaKey].cidades[cidadeKey] = { cidade: cidadeKey, contatos: [] }
-        (c.contatos || []).forEach(ct => {
+        if (!groups[rotaKey].cidades[cidadeKey]) {
+          groups[rotaKey].cidades[cidadeKey] = { cidade: cidadeKey, contatos: [] }
+        }
+        const contatosList = Array.isArray(c.contatos) ? c.contatos : []
+        contatosList.forEach(ct => {
           groups[rotaKey].cidades[cidadeKey].contatos.push(ct)
           groups[rotaKey].total++
         })
       })
+
+      if (groups[rotaKey].total === 0) {
+        const normRota = normalizeSearch(rotaKey)
+        rotas.forEach(r => {
+          const rRota = normalizeSearch(r.rota || '')
+          const rCid = normalizeSearch(r.cidade || '')
+          if (rRota === normRota || rCid === normRota || (normRota.includes('sao joao') && (rCid.includes('sao joao') || rRota.includes('sao joao')))) {
+            const cKey = r.cidade || 'Sem cidade'
+            if (!groups[rotaKey].cidades[cKey]) {
+              groups[rotaKey].cidades[cKey] = { cidade: cKey, contatos: [] }
+            }
+            if (!groups[rotaKey].cidades[cKey].contatos.some(ct => (ct.remoteJid && ct.remoteJid === r.remoteJid) || (ct.telefone && ct.telefone === r.telefone))) {
+              groups[rotaKey].cidades[cKey].contatos.push(r)
+              groups[rotaKey].total++
+            }
+          }
+        })
+      }
     })
     // Aplica edições persistidas (adicionar/remover) sobre as rotas sincronizadas do webhook
     rotaEdits.forEach(e => {
@@ -10272,8 +10316,8 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                 <button className="admin-btn admin-btn-sec" onClick={() => setShowNewRota(false)}>Cancelar</button>
                 <button className="admin-btn admin-btn-primary" disabled={!newRotaName.trim()} onClick={() => {
                   const trimmed = newRotaName.trim()
-                  if (isCityOrGeneric(trimmed, cidadesOrders)) {
-                    alert(`"${trimmed}" é o nome de uma cidade. Por favor, crie uma rota (ex: Rota 1, Rota Centro, Rota Terça, etc.).`)
+                  if (isCityOrGeneric(trimmed)) {
+                    alert(`"${trimmed}" é um termo genérico inválido. Por favor, crie uma rota com nome válido.`)
                     return
                   }
                   const grouped = {}
