@@ -138,12 +138,9 @@ function getItemCost(item, produtosList = []) {
 
 function getOrderBaseItems(order, produtosList = []) {
   if (!order) return []
-  let rawItems = []
-  if (Array.isArray(order.originalItems) && order.originalItems.length > 0) {
-    rawItems = order.originalItems.map(i => ({ ...i }))
-  } else if (Array.isArray(order.items) && order.items.length > 0) {
+  const mergeItemsAndReturned = () => {
     const map = new Map()
-    order.items.forEach(i => {
+    ;(order.items || []).forEach(i => {
       const key = String(i.id != null ? i.id : i.nome)
       map.set(key, { ...i })
     })
@@ -157,7 +154,22 @@ function getOrderBaseItems(order, produtosList = []) {
         map.set(key, { ...r, qty: retQty })
       }
     })
-    rawItems = Array.from(map.values())
+    return Array.from(map.values())
+  }
+
+  let rawItems = []
+  if (Array.isArray(order.originalItems) && order.originalItems.length > 0) {
+    rawItems = order.originalItems.map(i => ({ ...i }))
+    if (Array.isArray(order.returnedItems) && order.returnedItems.length > 0 && Array.isArray(order.items)) {
+      const origQty = rawItems.reduce((s, i) => s + (Number(i.qty) || 0), 0)
+      const combined = mergeItemsAndReturned()
+      const combinedQty = combined.reduce((s, i) => s + (Number(i.qty) || 0), 0)
+      if (combinedQty > origQty) {
+        rawItems = combined
+      }
+    }
+  } else if (Array.isArray(order.items) && order.items.length > 0) {
+    rawItems = mergeItemsAndReturned()
   } else if (Array.isArray(order.itens) && order.itens.length > 0) {
     rawItems = order.itens.map(i => ({ ...i }))
   }
@@ -958,33 +970,44 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   const revertOrderFinalization = async (orderId) => {
     const order = orders.find(o => String(o.id) === String(orderId))
     if (!order) return
-    if (!confirm('Deseja voltar este pedido para Acertos? (Isso irá reverter as devoluções e pagamentos)')) return
+    if (!confirm('Deseja voltar este pedido para Acertos? (Isso irá reverter os pagamentos mantendo o histórico de itens e devoluções)')) return
 
-    // 1. Restore items (add back returned quantities)
-    const baseItems = getOrderBaseItems(order)
+    // 1. Preserve original items (all 10) AND returned items history (e.g. 3 returned) AND kept items (e.g. 7 to pay)
+    const baseItems = getOrderBaseItems(order, produtosAtuais)
+    const keptItems = (Array.isArray(order.items) && order.items.length > 0)
+      ? order.items.map(i => ({ ...i }))
+      : baseItems.map(i => ({ ...i }))
+    const preservedReturned = Array.isArray(order.returnedItems) ? order.returnedItems.map(r => ({ ...r })) : []
 
-    const totalAvista = baseItems.filter(i => i.tipo === 'avista').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0)
-    const totalAprazo = baseItems.filter(i => i.tipo === 'aprazo').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0)
+    const totalAvista = keptItems.filter(i => i.tipo === 'avista').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0)
+    const totalAprazo = keptItems.filter(i => i.tipo === 'aprazo').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0)
+    const totalCobrar = Math.round((totalAvista + totalAprazo) * 100) / 100
 
     const updatedOrder = {
       ...order,
-      items: baseItems,
-      itens: baseItems,
+      items: keptItems,
+      itens: keptItems,
       originalItems: baseItems.map(i => ({ ...i })),
       totalAvista: Math.round(totalAvista * 100) / 100,
       totalAprazo: Math.round(totalAprazo * 100) / 100,
-      total: Math.round((totalAvista + totalAprazo) * 100) / 100,
+      total: totalCobrar,
+      totalAcerto: totalCobrar,
+      valorEmAberto: totalCobrar,
+      saldo_em_aberto: totalCobrar,
       desconto: 0,
       totalPago: 0,
+      total_pago: 0,
+      paymentHistory: [],
       status: 'acerto',
+      status_pagamento: 'em_aberto',
       isFinalizado: false,
       isCalote: false,
       calotePecas: 0,
       caloteTotalCusto: 0,
       caloteTotalVenda: 0,
       motivoEncerramento: null,
-      returnedItems: [],
-      totalReembolso: 0,
+      returnedItems: preservedReturned,
+      totalReembolso: order.totalReembolso || 0,
       paymentMethod: '',
       paymentSplits: null,
       payment: null,
@@ -1004,7 +1027,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
 
     setFinancial(prev => {
       const otherRecords = prev.filter(f => String(f.orderId) !== String(orderId))
-      const orderAprazoItems = baseItems.filter(i => i.tipo === 'aprazo')
+      const orderAprazoItems = keptItems.filter(i => i.tipo === 'aprazo')
 
       const restoredFinancial = orderAprazoItems.map(i => {
         const existing = prev.find(f => String(f.id) === String(orderId + '-' + i.id))
@@ -1029,7 +1052,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
       return newFin
     })
 
-    showToast(`Pedido #${orderId} voltou para Acertos! Pagamentos e devoluções revertidos.`)
+    showToast(`Pedido #${orderId} voltou para Acertos! Histórico de itens e devoluções preservado.`)
     sendStatusWebhook(updatedOrder, 'acerto')
   }
 
@@ -1659,7 +1682,9 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                   itens: (Array.isArray(localOrd.items) && localOrd.items.length > 0) ? localOrd.items : (localOrd.itens || remoteOrd.itens),
                   originalItems: (Array.isArray(localOrd.originalItems) && localOrd.originalItems.length > 0)
                     ? localOrd.originalItems
-                    : ((Array.isArray(localOrd.items) && localOrd.items.length > 0) ? localOrd.items : remoteOrd.originalItems),
+                    : ((Array.isArray(remoteOrd.originalItems) && remoteOrd.originalItems.length > 0)
+                      ? remoteOrd.originalItems
+                      : ((Array.isArray(localOrd.items) && localOrd.items.length > 0) ? localOrd.items : remoteOrd.items)),
                   total: localOrd.total !== undefined ? localOrd.total : remoteOrd.total
                 }
                 map.set(localIdStr, preserved)
@@ -1944,9 +1969,11 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
 
     const now = Date.now()
     const finalDue = customDue !== null ? (customDue || null) : (order.dataVencimento || null)
-    const activeItems = (Array.isArray(order.items) && order.items.length > 0)
-      ? order.items
-      : ((Array.isArray(order.originalItems) && order.originalItems.length > 0) ? order.originalItems : (order.itens || []))
+    const baseAllItems = getOrderBaseItems(order, produtosAtuais)
+    const isRevertingPreAcerto = (status !== 'entregue' && status !== 'acerto' && status !== 'concluido' && status !== 'calote' && status !== 'calote_parcial')
+    const activeItems = isRevertingPreAcerto
+      ? baseAllItems
+      : ((Array.isArray(order.items) && order.items.length > 0) ? order.items : baseAllItems)
 
     const isNowCalote = status === 'calote'
     const isNowCaloteParcial = status === 'calote_parcial'
@@ -1954,19 +1981,25 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     const caloteCustoVal = isNowCalote ? (order.caloteTotalCusto || activeItems.reduce((s, i) => s + ((Number(i.preco_custo) || getItemCost(i, produtosAtuais) || 0) * (Number(i.qty) || 0)), 0)) : 0
     const caloteVendaVal = isNowCalote ? (order.caloteTotalVenda || activeItems.reduce((s, i) => s + ((Number(i.preco) || 0) * (Number(i.qty) || 0)), 0) || order.total || order.totalOriginal || 0) : 0
 
+    const restoredAvista = isRevertingPreAcerto ? Math.round(activeItems.filter(i => i.tipo === 'avista').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAvista
+    const restoredAprazo = isRevertingPreAcerto ? Math.round(activeItems.filter(i => i.tipo === 'aprazo').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAprazo
+    const restoredTotal = isRevertingPreAcerto ? Math.round((restoredAvista + restoredAprazo) * 100) / 100 : order.total
+
     let updated = {
       ...order,
       items: activeItems,
       itens: activeItems,
-      originalItems: (Array.isArray(order.originalItems) && order.originalItems.length > 0) ? order.originalItems : activeItems,
+      originalItems: baseAllItems.length > 0 ? baseAllItems : activeItems,
       status,
       isCalote: isNowCalote,
       motivoEncerramento: isNowCalote ? 'calote_100' : (isNowCaloteParcial ? 'calote_parcial' : null),
       calotePecas: calotePecasVal,
       caloteTotalCusto: caloteCustoVal,
       caloteTotalVenda: caloteVendaVal,
-      total: isNowCalote ? (caloteVendaVal || order.total || order.totalOriginal || 0) : order.total,
-      totalOriginal: isNowCalote ? (caloteVendaVal || order.totalOriginal || order.total || 0) : (order.totalOriginal || order.total),
+      totalAvista: restoredAvista,
+      totalAprazo: restoredAprazo,
+      total: isNowCalote ? (caloteVendaVal || order.total || order.totalOriginal || 0) : restoredTotal,
+      totalOriginal: isNowCalote ? (caloteVendaVal || order.totalOriginal || order.total || 0) : (order.totalOriginal || restoredTotal),
       isFinalizado: (status === 'concluido' || isNowCalote || isNowCaloteParcial) ? true : (['pre-pedido', 'pendente', 'confirmado', 'em-andamento', 'em-rota', 'entregue', 'acerto'].includes(status) ? false : order.isFinalizado),
       dataVencimento: finalDue,
       deliveredAt: status === 'entregue' ? (order.deliveredAt || now) : order.deliveredAt,
@@ -1975,7 +2008,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
       updatedAt: now
     }
 
-    if (status !== 'entregue' && status !== 'acerto' && status !== 'concluido') {
+    if (isRevertingPreAcerto) {
       updated = {
         ...updated,
         desconto: 0,
@@ -2057,42 +2090,77 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   const updateOrderRota = async (id, rota) => {
     const order = orders.find(o => String(o.id) === String(id))
     if (!order) return
-    const updatedCustomer = {
-      ...(order.customer || {}),
-      endereco: {
-        ...(order.customer?.endereco || {}),
-        rota: rota || ''
+    const cleanRota = rota || ''
+    const now = Date.now()
+    const userPhone = normalizePhone(order.customer?.telefone || order.telefone)
+    const targetUserId = order.user_id ? String(order.user_id) : ''
+
+    const matchesSameCustomer = (o) => {
+      if (!o) return false
+      if (String(o.id) === String(id)) return true
+      if (targetUserId && o.user_id && String(o.user_id) === targetUserId) return true
+      if (userPhone) {
+        const p = normalizePhone(o.customer?.telefone || o.telefone)
+        if (p && p === userPhone) return true
       }
+      return false
     }
-    const updated = {
-      ...order,
-      customer: updatedCustomer,
-      lastModified: Date.now(),
-      updatedAt: Date.now()
-    }
+
+    const changedOrders = []
     setOrders(prev => {
-      const next = prev.map(o => String(o.id) === String(id) ? updated : o)
+      const next = prev.map(o => {
+        if (!matchesSameCustomer(o)) return o
+        const curRota = o.customer?.endereco?.rota || o.endereco?.rota || ''
+        if (String(o.id) !== String(id) && curRota === cleanRota) return o
+        const updatedCustomer = {
+          ...(o.customer || {}),
+          endereco: {
+            ...(o.customer?.endereco || o.endereco || {}),
+            rota: cleanRota
+          }
+        }
+        const upd = {
+          ...o,
+          customer: updatedCustomer,
+          lastModified: now,
+          updatedAt: now
+        }
+        changedOrders.push(upd)
+        return upd
+      })
       LS.set(STORAGE_ORDERS, next)
       return next
     })
-    await upsertOrder(updated)
+    if (changedOrders.length === 1) {
+      await upsertOrder(changedOrders[0])
+    } else if (changedOrders.length > 1) {
+      await upsertOrders(changedOrders)
+    }
 
     // Sincroniza também a rota no cadastro do usuário
-    const userPhone = normalizePhone(order.customer?.telefone)
-    const existingUser = usuarios.find(u => (order.user_id && u.id === order.user_id) || (userPhone && normalizePhone(u.telefone) === userPhone))
+    const existingUser = usuarios.find(u => (targetUserId && String(u.id) === targetUserId) || (userPhone && normalizePhone(u.telefone) === userPhone))
     if (existingUser) {
       const updatedUser = {
         ...existingUser,
         endereco: {
           ...(existingUser.endereco || {}),
-          rota: rota || ''
+          rota: cleanRota
         }
       }
-      setUsuarios(prev => prev.map(u => u.id === existingUser.id ? updatedUser : u))
+      setUsuarios(prev => {
+        const next = prev.map(u => u.id === existingUser.id ? updatedUser : u)
+        LS.set('thsm_usuarios', next)
+        return next
+      })
       upsertUser(updatedUser).catch(() => {})
     }
 
-    showToast(rota ? `Rota do pedido #${id} definida para "${rota}"` : `Rota do pedido #${id} removida`)
+    const extraCount = Math.max(0, changedOrders.length - 1)
+    showToast(
+      cleanRota
+        ? `Rota "${cleanRota}" definida para o pedido #${id}${extraCount > 0 ? ` e mais ${extraCount} pedido(s) do cliente` : ''}`
+        : `Rota removida do pedido #${id}${extraCount > 0 ? ` e mais ${extraCount} pedido(s) do cliente` : ''}`
+    )
   }
 
   const preApprovarPedido = (orderId, rejectedItemIds, replacements = [], dataVencimento = null) => {
@@ -3332,22 +3400,33 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     if (Array.isArray(rotas)) {
       rotas.forEach(r => {
         const phone = normalizePhone((r.remoteJid || '').replace(/@.*/, ''))
-        if (phone) {
-          const clean = (r.rota && !isCityOrGeneric(r.rota, cidadesOrders)) ? r.rota.trim() : 'Sem rota'
-          map[phone] = clean
+        if (phone && r.rota && !isCityOrGeneric(r.rota, cidadesOrders)) {
+          map[phone] = r.rota.trim()
+        }
+      })
+    }
+    if (Array.isArray(orders)) {
+      // Ordena do mais antigo para o mais recente para que a rota mais recente prevaleça
+      const sortedOrders = [...orders].sort((a, b) => getOrderTime(a) - getOrderTime(b))
+      sortedOrders.forEach(o => {
+        const phone = normalizePhone(o.customer?.telefone || o.telefone)
+        const r = o.customer?.endereco?.rota || o.endereco?.rota
+        if (phone && r && !isCityOrGeneric(r, cidadesOrders)) {
+          map[phone] = r.trim()
         }
       })
     }
     if (Array.isArray(usuarios)) {
       usuarios.forEach(u => {
         const phone = normalizePhone(u.telefone)
-        if (phone && u.endereco?.rota && !isCityOrGeneric(u.endereco.rota, cidadesOrders)) {
-          map[phone] = u.endereco.rota.trim()
+        const r = u.endereco?.rota || u.rota
+        if (phone && r && !isCityOrGeneric(r, cidadesOrders)) {
+          map[phone] = r.trim()
         }
       })
     }
     return map
-  }, [rotas, usuarios, cidadesOrders])
+  }, [rotas, orders, usuarios, cidadesOrders])
 
   const { userMapByPhone, userMapById } = useMemo(() => {
     const byPhone = new Map()
@@ -3393,8 +3472,13 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     const phone = normalizePhone(o.customer?.telefone || o.telefone)
     const phoneRota = phone ? rotaDeTelefone[phone] : ''
     if (phoneRota && !isCityOrGeneric(phoneRota, cidadesOrders)) return phoneRota.trim()
+    if (o.user_id) {
+      const u = userMapById.get(String(o.user_id))
+      const uRota = u?.endereco?.rota || u?.rota
+      if (uRota && !isCityOrGeneric(uRota, cidadesOrders)) return uRota.trim()
+    }
     return 'Sem rota'
-  }, [rotaDeTelefone, cidadesOrders])
+  }, [rotaDeTelefone, userMapById, cidadesOrders])
 
   const getOrderDue = useCallback((o) => o.dataVencimento || financial.find(f => f.orderId === o.id)?.dueDate || '', [financial])
 
@@ -6011,8 +6095,12 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                       <td>{getOrderCustomerPhone(o) || '-'}</td>
                       <td>{[o.customer?.endereco?.cidade, o.customer?.endereco?.estado].filter(Boolean).join('/') || '-'}</td>
                       <td onClick={e => e.stopPropagation()}>
+                        {(() => {
+                          const resolvedRota = rotaDeOrder(o)
+                          const selectVal = resolvedRota && resolvedRota !== 'Sem rota' ? resolvedRota : ''
+                          return (
                         <select
-                          value={o.customer?.endereco?.rota !== undefined && o.customer?.endereco?.rota !== null ? o.customer.endereco.rota : ((normalizePhone(o.customer?.telefone) ? rotaDeTelefone[normalizePhone(o.customer?.telefone)] : '') || '')}
+                          value={selectVal}
                           onChange={e => {
                             const val = e.target.value
                             if (val === '__NEW__') {
@@ -6029,9 +6117,9 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                             borderRadius: '6px',
                             border: '1px solid var(--admin-border)',
                             fontSize: '0.74rem',
-                            background: (o.customer?.endereco?.rota !== undefined && o.customer?.endereco?.rota !== null ? o.customer.endereco.rota : (normalizePhone(o.customer?.telefone) ? rotaDeTelefone[normalizePhone(o.customer?.telefone)] : '')) ? '#eff6ff' : 'white',
-                            color: (o.customer?.endereco?.rota !== undefined && o.customer?.endereco?.rota !== null ? o.customer.endereco.rota : (normalizePhone(o.customer?.telefone) ? rotaDeTelefone[normalizePhone(o.customer?.telefone)] : '')) ? '#1d4ed8' : 'var(--admin-text)',
-                            fontWeight: (o.customer?.endereco?.rota !== undefined && o.customer?.endereco?.rota !== null ? o.customer.endereco.rota : (normalizePhone(o.customer?.telefone) ? rotaDeTelefone[normalizePhone(o.customer?.telefone)] : '')) ? 600 : 400,
+                            background: selectVal ? '#eff6ff' : 'white',
+                            color: selectVal ? '#1d4ed8' : 'var(--admin-text)',
+                            fontWeight: selectVal ? 600 : 400,
                             maxWidth: '140px',
                             cursor: 'pointer'
                           }}
@@ -6042,6 +6130,8 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                           ))}
                           <option value="__NEW__">➕ Nova Rota...</option>
                         </select>
+                          )
+                        })()}
                       </td>
                       <td>{formatDate(o.date)}</td>
                       <td onClick={e => e.stopPropagation()}>
@@ -6137,7 +6227,8 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                 const totalPieces = (Array.isArray(o.items) && o.items.length > 0 ? o.items : (Array.isArray(o.originalItems) && o.originalItems.length > 0 ? o.originalItems : (o.itens || []))).reduce((s, i) => s + (Number(i.qty) || 0), 0)
                 const e = o.customer?.endereco || o.endereco || {}
                 const cityState = [e.cidade, e.estado].filter(Boolean).join('/') || '-'
-                const currentRota = e.rota !== undefined && e.rota !== null ? e.rota : ((normalizePhone(clientPhone) ? rotaDeTelefone[normalizePhone(clientPhone)] : '') || '')
+                const resolvedRota = rotaDeOrder(o)
+                const currentRota = resolvedRota && resolvedRota !== 'Sem rota' ? resolvedRota : ''
                 const addressParts = [e.rua, e.numero, e.bairro, e.cidade, e.estado, e.cep].filter(Boolean)
                 const mapsUrl = addressParts.length > 0 ? ('https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(addressParts.join(', '))) : null
 
