@@ -21,10 +21,6 @@ function formatDate(str) {
   return d.toLocaleDateString('pt-BR')
 }
 
-function diffDays(a, b) {
-  return Math.floor((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / (1000 * 60 * 60 * 24))
-}
-
 export function getDueStatus(dueDateStr, paidDateStr, status) {
   if (status === 'pago') {
     return { type: 'paid', days: 0, label: paidDateStr ? `Pago em ${formatDate(paidDateStr)}` : 'Pago' }
@@ -38,16 +34,20 @@ export function getDueStatus(dueDateStr, paidDateStr, status) {
 
   if (diff < 0) {
     const overdueDays = Math.abs(diff)
-    return { type: 'overdue', days: overdueDays, label: `${overdueDays} ${overdueDays === 1 ? 'dia' : 'dias'} em atraso` }
+    return { type: 'overdue', days: overdueDays, label: `Venceu há ${overdueDays} ${overdueDays === 1 ? 'dia' : 'dias'}` }
   }
   if (diff === 0) {
-    return { type: 'today', days: 0, label: 'Vence hoje!' }
+    return { type: 'today', days: 0, label: 'Vence hoje' }
   }
   return { type: 'future', days: diff, label: `Faltam ${diff} ${diff === 1 ? 'dia' : 'dias'}` }
 }
 
 function hoje() {
-  return new Date().toISOString().split('T')[0]
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }
 
 export function getUserOrderStatusInfo(status) {
@@ -89,7 +89,9 @@ export function sanitizeUserFacingText(txt) {
   return String(txt)
     .replace(/calote\s*parcial/gi, 'Saldo em Aberto')
     .replace(/calote\s*100%/gi, 'Pendente')
-    .replace(/calote/gi, 'Pendente')
+    .replace(/calote\w*/gi, 'Pendente')
+    .replace(/saldo\s*devedor/gi, 'Saldo em Aberto')
+    .replace(/inadimpl[eê]n\w*/gi, 'Em Aberto')
 }
 
 function getLS(key) {
@@ -939,7 +941,7 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                 </div>
               </div>
               <div className="admin-card card-yellow">
-                <i className="fa-solid fa-circle-exclamation"></i>
+                <i className="fa-solid fa-wallet"></i>
                 <div>
                   <strong>{orderCounts.emAberto}</strong>
                   <span>Valor em Aberto</span>
@@ -1131,10 +1133,10 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                         {Number(o.valorEmAberto) > 0 && (
                           <div className="dash-order-alert-box">
                             <div className="dash-alert-left">
-                              <i className="fa-solid fa-circle-exclamation"></i>
+                              <i className="fa-solid fa-circle-info"></i>
                               <div>
                                 <strong>Valor em Aberto</strong>
-                                <span>{o.vencimento ? `Vencimento: ${formatDate(o.vencimento)}` : 'Aguardando quitação'}</span>
+                                <span>{o.vencimento ? `Vencimento: ${formatDate(o.vencimento)}` : 'Aguardando acerto'}</span>
                               </div>
                             </div>
                             <div className="dash-alert-amount">{formatPreco(o.valorEmAberto)}</div>
@@ -1210,10 +1212,10 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                 </div>
               </div>
               <div className="admin-card card-red">
-                <i className="fa-solid fa-exclamation-triangle"></i>
+                <i className="fa-solid fa-calendar-xmark"></i>
                 <div>
                   <strong>{formatPreco(atrasadosTotal)}</strong>
-                  <span>Em Atraso</span>
+                  <span>Vencidas</span>
                 </div>
               </div>
               <div className="admin-card card-green">
@@ -1246,7 +1248,7 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
               {[
                 { id: 'todas', label: 'Todas', count: finCounts.todas },
                 { id: 'pendente', label: 'Pendentes', count: finCounts.pendente },
-                { id: 'atrasado', label: 'Em Atraso', count: finCounts.atrasado },
+                { id: 'atrasado', label: 'Vencidas', count: finCounts.atrasado },
                 { id: 'pago', label: 'Pagas', count: finCounts.pago },
               ].map(t => (
                 <button key={t.id} className={`admin-tab ${finFilter === t.id ? 'active' : ''}`} onClick={() => setFinFilter(t.id)}>
@@ -1294,14 +1296,14 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                         {/* Header do Card Financeiro */}
                         <div className="dash-fin-card-header">
                           <div className="dash-fin-id-box">
-                            <i className={isPaid ? 'fa-solid fa-circle-check' : isOverdue ? 'fa-solid fa-triangle-exclamation' : 'fa-solid fa-clock'}></i>
+                            <i className={isPaid ? 'fa-solid fa-circle-check' : 'fa-solid fa-clock'}></i>
                             <div className="dash-fin-info">
                               <span className="dash-fin-item-name">{sanitizeUserFacingText(f.itemName)} ({f.qty}x)</span>
                               <span className="dash-fin-order-ref">Pedido #{f.orderId?.toString().slice(-6) || '-'}</span>
                             </div>
                           </div>
                           <span className={`status-tag ${isPaid ? 'status-pago' : isOverdue ? 'status-atrasado' : 'status-pendente'}`}>
-                            {isPaid ? 'Pago' : isOverdue ? 'Em Atraso' : 'Pendente'}
+                            {isPaid ? 'Pago' : isOverdue ? 'Vencida' : 'Pendente'}
                           </span>
                         </div>
 
@@ -1408,8 +1410,8 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                       <div className="detail-section">
                         <h4><i className="fa-solid fa-calendar"></i> Contas a Prazo</h4>
                         {orderFin.map(f => {
-                          const diff = diffDays(hoje(), f.dueDate)
-                          const overdue = f.status === 'pendente' && diff > 0
+                          const dueInfo = getDueStatus(f.dueDate, f.paidDate, f.status)
+                          const overdue = dueInfo.type === 'overdue'
                           return (
                             <div key={f.id} className="detail-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
                               <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
@@ -1418,12 +1420,15 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                               </div>
                               <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', fontSize: '0.78rem' }}>
                                 <span style={{ color: overdue ? 'var(--danger)' : 'var(--text-muted)' }}>
-                                  Vence: {formatDate(f.dueDate)}
-                                  {overdue && <span style={{ color: 'var(--danger)', fontWeight: 700 }}> ({diff} dias atrasado)</span>}
-                                  {f.status === 'pendente' && !overdue && diff <= 0 && <span style={{ color: 'var(--text-muted)' }}> (faltam {Math.abs(diff)} dias)</span>}
+                                  {overdue ? 'Venceu: ' : 'Vence: '}{formatDate(f.dueDate)}
+                                  {f.status === 'pendente' && f.dueDate && (
+                                    <span style={{ color: overdue ? 'var(--danger)' : 'var(--text-muted)', fontWeight: overdue ? 700 : 400 }}>
+                                      {' '}({dueInfo.label})
+                                    </span>
+                                  )}
                                 </span>
                                 <span className={`status-tag ${f.status === 'pago' ? 'status-pago' : overdue ? 'status-atrasado' : 'status-pendente'}`}>
-                                  {f.status === 'pago' ? 'Pago' : overdue ? 'Atrasado' : 'Pendente'}
+                                  {f.status === 'pago' ? 'Pago' : overdue ? 'Vencida' : 'Pendente'}
                                 </span>
                               </div>
                             </div>

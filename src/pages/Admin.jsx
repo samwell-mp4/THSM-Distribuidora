@@ -61,7 +61,11 @@ const STATUS_LABELS = {
 }
 
 function hoje() {
-  return new Date().toISOString().split('T')[0]
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }
 
 function cleanDecimalInput(val) {
@@ -8817,7 +8821,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                         </thead>
                         <tbody>
                           {filteredFin.map(f => {
-                            const dias = diffDays(hoje(), f.dueDate)
+                            const dias = diffDays(f.dueDate, hoje())
                             const atrasado = f.status === 'pendente' && dias > 0
                             const pm = formatPagamento(f.paymentMethod)
                             return (
@@ -8882,7 +8886,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                     {/* Cartões Responsivos de Contas a Receber (Mobile) */}
                     <div className="fin-cards-mobile">
                       {filteredFin.map(f => {
-                        const dias = diffDays(hoje(), f.dueDate)
+                        const dias = diffDays(f.dueDate, hoje())
                         const atrasado = f.status === 'pendente' && dias > 0
                         const isPago = f.status === 'pago'
                         const pm = formatPagamento(f.paymentMethod)
