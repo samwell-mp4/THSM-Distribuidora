@@ -126,9 +126,6 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
   useEffect(() => { sessionStorage.setItem('thsm_user_tab', tab) }, [tab])
   const [finFilter, setFinFilter] = useState('todas')
   const [selectedOrder, setSelectedOrder] = useState(null)
-  const [showPayment, setShowPayment] = useState(null)
-  const [paymentStep, setPaymentStep] = useState('review')
-  const [processing, setProcessing] = useState(false)
   const [prodSearch, setProdSearch] = useState('')
   const [showComanda, setShowComanda] = useState(null)
   const [prodCategoria, setProdCategoria] = useState('TODOS')
@@ -466,9 +463,64 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
 
   const userFinancial = useMemo(() => {
     if (!currentUser) return []
-    const orderIds = new Set(userOrders.map(o => o.id))
-    return financial.filter(f => orderIds.has(f.orderId))
-  }, [financial, userOrders])
+    const orderIds = new Set(userOrders.map(o => String(o.id)))
+    return financial.filter(f => f && orderIds.has(String(f.orderId)) && f.status !== 'cancelado')
+  }, [financial, userOrders, currentUser])
+
+  const userFinancialOrders = useMemo(() => {
+    const groups = new Map()
+    userFinancial.forEach(f => {
+      const key = String(f.orderId)
+      if (!groups.has(key)) {
+        const order = userOrders.find(o => String(o.id) === key) || allOrders.find(o => String(o.id) === key) || null
+        groups.set(key, {
+          orderId: f.orderId,
+          order,
+          records: [],
+          totalValue: 0,
+          pendingValue: 0,
+          paidValue: 0,
+          totalQty: 0,
+        })
+      }
+      const g = groups.get(key)
+      const val = Number(f.value) || 0
+      const qty = Number(f.qty) || 0
+      g.records.push(f)
+      g.totalValue += val
+      g.totalQty += qty
+      if (f.status === 'pago') {
+        g.paidValue += val
+      } else {
+        g.pendingValue += val
+      }
+    })
+
+    return Array.from(groups.values()).map(g => {
+      const pendingRecords = g.records.filter(r => r.status !== 'pago')
+      const allPaid = pendingRecords.length === 0
+      const dueDates = (allPaid ? g.records : pendingRecords)
+        .map(r => r.dueDate)
+        .filter(Boolean)
+        .sort()
+      const dueDate = dueDates[0] || g.order?.vencimento || ''
+      const paidDates = g.records.map(r => r.paidDate).filter(Boolean).sort()
+      const paidDate = allPaid ? (paidDates[paidDates.length - 1] || '') : ''
+      const status = allPaid ? 'pago' : 'pendente'
+      const dueInfo = getDueStatus(dueDate, paidDate, status)
+      return {
+        ...g,
+        dueDate,
+        paidDate,
+        status,
+        dueInfo,
+      }
+    }).sort((a, b) => {
+      const da = a.dueDate || '9999-12-31'
+      const db = b.dueDate || '9999-12-31'
+      return da.localeCompare(db)
+    })
+  }, [userFinancial, userOrders, allOrders])
 
   const orderCounts = useMemo(() => {
     return {
@@ -484,23 +536,22 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
     let pend = 0
     let atras = 0
     let pagas = 0
-    userFinancial.forEach(f => {
-      const st = getDueStatus(f.dueDate, f.paidDate, f.status)
-      if (st.type === 'paid') {
+    userFinancialOrders.forEach(g => {
+      if (g.dueInfo.type === 'paid') {
         pagas++
-      } else if (st.type === 'overdue') {
+      } else if (g.dueInfo.type === 'overdue') {
         atras++
       } else {
         pend++
       }
     })
-    return { todas: userFinancial.length, pendente: pend, atrasado: atras, pago: pagas }
-  }, [userFinancial])
+    return { todas: userFinancialOrders.length, pendente: pend, atrasado: atras, pago: pagas }
+  }, [userFinancialOrders])
 
   const pendentes = userFinancial.filter(f => f.status === 'pendente')
-  const pendentesTotal = pendentes.reduce((s, f) => s + f.value, 0)
+  const pendentesTotal = pendentes.reduce((s, f) => s + (Number(f.value) || 0), 0)
   const atrasados = userFinancial.filter(f => f.status === 'pendente' && getDueStatus(f.dueDate, f.paidDate, f.status).type === 'overdue')
-  const atrasadosTotal = atrasados.reduce((s, f) => s + f.value, 0)
+  const atrasadosTotal = atrasados.reduce((s, f) => s + (Number(f.value) || 0), 0)
 
   const deleteOrder = (id) => {
     if (!confirm('Excluir este pedido?')) return
@@ -519,27 +570,6 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
       localStorage.setItem('thsm_pending_orders', JSON.stringify(nextPending))
     } catch {}
     supabaseDeleteOrder(id)
-  }
-
-  const openPayment = (f) => {
-    setShowPayment(f)
-    setPaymentStep('review')
-  }
-
-  const processPayment = () => {
-    setProcessing(true)
-    setTimeout(() => {
-      setPaymentStep('success')
-      setProcessing(false)
-      const updated = financial.map(f => f.id === showPayment.id ? { ...f, status: 'pago', paidDate: hoje() } : f)
-      setFinancial(updated)
-      setLS(LS_FINANCIAL, updated)
-    }, 2000)
-  }
-
-  const closePayment = () => {
-    setShowPayment(null)
-    setPaymentStep('review')
   }
 
   const getPreAddCartItemsOrdered = () => {
@@ -766,16 +796,6 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
 
   const removeEditedItem = (idx) => {
     setEditedPreItems(prev => prev.filter((_, i) => i !== idx))
-  }
-
-  function generatePixCode() {
-    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
-    let code = '00020126580014BR.GOV.BCB.PIX0136'
-    for (let i = 0; i < 32; i++) code += chars.charAt(Math.floor(Math.random() * chars.length))
-    code += '52040000530398654'
-    code += String(showPayment?.value?.toFixed(2).replace('.', '') || '000').padStart(10, '0')
-    code += '5802BR5925THSM Distribuidora6009SAO PAULO62070503***6304FFFF'
-    return code
   }
 
   return (
@@ -1229,7 +1249,7 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
             <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.85rem', flexWrap: 'wrap', alignItems: 'center' }}>
               <div className="search-box" style={{ flex: 1, minWidth: 160 }}>
                 <i className="fa-solid fa-magnifying-glass"></i>
-                <input type="text" placeholder="Buscar por item..." value={finSearch} onChange={e => setFinSearch(e.target.value)} />
+                <input type="text" placeholder="Buscar por pedido ou item..." value={finSearch} onChange={e => setFinSearch(e.target.value)} />
                 {finSearch && <button className="search-clear" onClick={() => setFinSearch('')}><i className="fa-solid fa-xmark"></i></button>}
               </div>
               <input type="date" value={finDateStart} onChange={e => setFinDateStart(e.target.value)} style={{ padding: '0.4rem 0.5rem', borderRadius: 6, border: '1px solid var(--border)', fontSize: '0.78rem' }} title="Data início" />
@@ -1257,8 +1277,8 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
               ))}
             </div>
             {(() => {
-              let filtered = userFinancial.filter(f => {
-                const st = getDueStatus(f.dueDate, f.paidDate, f.status)
+              let filtered = userFinancialOrders.filter(g => {
+                const st = g.dueInfo
                 if (finFilter === 'pendente') {
                   if (st.type === 'paid' || st.type === 'overdue') return false
                 } else if (finFilter === 'atrasado') {
@@ -1267,10 +1287,13 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                   if (st.type !== 'paid') return false
                 }
                 if (finSearch.trim()) {
-                  if (!searchMatches(sanitizeUserFacingText(f.itemName), finSearch)) return false
+                  const q = finSearch.trim().replace(/^#/, '')
+                  const matchOrderId = String(g.orderId).toLowerCase().includes(q.toLowerCase())
+                  const matchItem = g.records.some(r => searchMatches(sanitizeUserFacingText(r.itemName), finSearch))
+                  if (!matchOrderId && !matchItem) return false
                 }
-                if (finDateStart && f.dueDate < finDateStart) return false
-                if (finDateEnd && f.dueDate > finDateEnd) return false
+                if (finDateStart && (!g.dueDate || g.dueDate < finDateStart)) return false
+                if (finDateEnd && (!g.dueDate || g.dueDate > finDateEnd)) return false
                 return true
               })
 
@@ -1282,15 +1305,15 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                 </div>
               ) : (
                 <div className="dash-fin-list">
-                  {filtered.map(f => {
-                    const dueInfo = getDueStatus(f.dueDate, f.paidDate, f.status)
+                  {filtered.map(g => {
+                    const dueInfo = g.dueInfo
                     const isOverdue = dueInfo.type === 'overdue'
                     const isPaid = dueInfo.type === 'paid'
-                    const order = allOrders.find(o => o.id === f.orderId)
+                    const order = g.order
 
                     return (
                       <div
-                        key={f.id}
+                        key={g.orderId}
                         className={`dash-fin-card ${isOverdue ? 'fin-card-overdue' : isPaid ? 'fin-card-paid' : 'fin-card-pending'}`}
                       >
                         {/* Header do Card Financeiro */}
@@ -1298,8 +1321,11 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                           <div className="dash-fin-id-box">
                             <i className={isPaid ? 'fa-solid fa-circle-check' : 'fa-solid fa-clock'}></i>
                             <div className="dash-fin-info">
-                              <span className="dash-fin-item-name">{sanitizeUserFacingText(f.itemName)} ({f.qty}x)</span>
-                              <span className="dash-fin-order-ref">Pedido #{f.orderId?.toString().slice(-6) || '-'}</span>
+                              <span className="dash-fin-item-name">Pedido #{String(g.orderId).slice(-6)}</span>
+                              <span className="dash-fin-order-ref">
+                                {g.records.length} {g.records.length === 1 ? 'item' : 'itens'} &middot; {g.totalQty} {g.totalQty === 1 ? 'peça' : 'peças'}
+                                {order?.date ? ` · ${formatDate(order.date)}` : ''}
+                              </span>
                             </div>
                           </div>
                           <span className={`status-tag ${isPaid ? 'status-pago' : isOverdue ? 'status-atrasado' : 'status-pendente'}`}>
@@ -1307,15 +1333,29 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                           </span>
                         </div>
 
+                        {/* Itens agrupados do pedido */}
+                        <div className="dash-fin-items">
+                          {g.records.map(r => (
+                            <div key={r.id} className="dash-fin-item-row">
+                              <span className="dash-fin-item-label">
+                                {sanitizeUserFacingText(r.itemName)} ({r.qty}x)
+                              </span>
+                              <span className="dash-fin-item-val">
+                                {formatPreco(r.value)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+
                         {/* Corpo com Valor e Prazos Claros */}
                         <div className="dash-fin-body">
                           <div className="dash-fin-amount-box">
-                            <span className="dash-fin-amount-label">Valor a Pagar</span>
-                            <span className="dash-fin-amount">{formatPreco(f.value)}</span>
+                            <span className="dash-fin-amount-label">{isPaid ? 'Valor Pago' : 'Valor a Pagar'}</span>
+                            <span className="dash-fin-amount">{formatPreco(isPaid ? g.totalValue : g.pendingValue)}</span>
                           </div>
                           <div className="dash-fin-dates-box">
                             <span className="dash-fin-date-row">
-                              Vencimento: <strong className={isOverdue ? 'text-danger' : ''}>{f.dueDate ? formatDate(f.dueDate) : '-'}</strong>
+                              Vencimento: <strong className={isOverdue ? 'text-danger' : ''}>{g.dueDate ? formatDate(g.dueDate) : '-'}</strong>
                             </span>
                             <span className={`dash-fin-days-row ${isPaid ? 'days-ok' : isOverdue ? 'days-overdue' : dueInfo.type === 'today' ? 'days-today' : 'days-future'}`}>
                               {dueInfo.label}
@@ -1324,8 +1364,8 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                         </div>
 
                         {/* Ações do Card */}
-                        <div className="dash-fin-footer">
-                          {order && (
+                        {order && (
+                          <div className="dash-fin-footer">
                             <button
                               type="button"
                               className="dash-btn-fin-order"
@@ -1334,18 +1374,8 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                             >
                               <i className="fa-solid fa-file-invoice"></i> Ver Pedido
                             </button>
-                          )}
-                          {f.status === 'pendente' && (
-                            <button
-                              type="button"
-                              className="dash-btn-pay-pix"
-                              title="Pagar via PIX"
-                              onClick={() => openPayment(f)}
-                            >
-                              <i className="fa-solid fa-qrcode"></i> Pagar via PIX
-                            </button>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </div>
                     )
                   })}
@@ -1619,112 +1649,6 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
           <span>Catálogo</span>
         </button>
       </nav>
-
-      {showPayment && (
-        <div className="admin-overlay">
-          <div className="admin-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
-            <div className="admin-modal-header">
-              <h3><i className="fa-solid fa-credit-card"></i> Pagamento</h3>
-              <button className="admin-modal-close" onClick={closePayment}><i className="fa-solid fa-times"></i></button>
-            </div>
-            <div className="admin-modal-body">
-              {paymentStep === 'review' && (
-                <>
-                  <div style={{ padding: '0.5rem 0' }}>
-                    <div style={{ background: '#f9fafb', borderRadius: 10, padding: '1rem', marginBottom: '1rem' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.35rem' }}>
-                        <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>Item</span>
-                        <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>Valor</span>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span style={{ fontWeight: 600 }}>{sanitizeUserFacingText(showPayment.itemName)} ({showPayment.qty}x)</span>
-                        <span style={{ fontWeight: 800, fontSize: '1.1rem', color: 'var(--accent)' }}>{formatPreco(showPayment.value)}</span>
-                      </div>
-                    </div>
-                    <div style={{ background: '#f9fafb', borderRadius: 10, padding: '1rem', marginBottom: '1rem' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.35rem' }}>
-                        <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>Vencimento</span>
-                        <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>Cliente</span>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span>{formatDate(showPayment.dueDate)}</span>
-                        <span>{currentUser?.nome || '-'}</span>
-                      </div>
-                    </div>
-                    <div style={{ background: '#f0fdf4', borderRadius: 10, padding: '0.75rem 1rem', border: '1px solid #bbf7d0', display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                      <i className="fa-solid fa-qrcode" style={{ color: 'var(--success)', fontSize: '1.2rem' }}></i>
-                      <div style={{ fontSize: '0.82rem', color: '#166534' }}>
-                        <strong>Pagamento via PIX</strong>
-                        <div style={{ fontSize: '0.75rem' }}>Escaneie o código ou copie a chave</div>
-                      </div>
-                    </div>
-                  </div>
-                  <button className="admin-btn" style={{ width: '100%', justifyContent: 'center', background: 'var(--accent)', color: 'white', borderColor: 'var(--accent)', padding: '0.7rem' }} onClick={() => setPaymentStep('pix')}>
-                    <i className="fa-solid fa-qrcode"></i> Gerar PIX para pagamento
-                  </button>
-                </>
-              )}
-              {paymentStep === 'pix' && (
-                <>
-                  <div style={{ padding: '0.5rem 0', textAlign: 'center' }}>
-                    <div style={{ background: 'white', borderRadius: 12, padding: '1.25rem', marginBottom: '0.75rem', border: '2px dashed var(--admin-border)' }}>
-                      <div style={{ width: 160, height: 160, margin: '0 auto 0.75rem', background: '#f0f2f5', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', border: '1px solid var(--admin-border)' }}>
-                        <i className="fa-solid fa-qrcode" style={{ fontSize: '4rem', color: 'var(--admin-text-sec)' }}></i>
-                      </div>
-                      <div style={{ fontSize: '0.72rem', color: 'var(--admin-text-sec)', wordBreak: 'break-all', background: '#f9fafb', padding: '0.5rem', borderRadius: 6, fontFamily: 'monospace' }}>
-                        {generatePixCode()}
-                      </div>
-                      <button className="admin-btn" style={{ marginTop: '0.5rem', fontSize: '0.75rem' }} onClick={() => { navigator.clipboard?.writeText(generatePixCode()); alert('Código PIX copiado!') }}>
-                        <i className="fa-solid fa-copy"></i> Copiar código
-                      </button>
-                    </div>
-                    <div style={{ background: '#fefce8', borderRadius: 10, padding: '0.75rem 1rem', marginBottom: '1rem', border: '1px solid #fde68a', textAlign: 'left', fontSize: '0.8rem', color: '#92400e' }}>
-                      <i className="fa-solid fa-circle-info" style={{ marginRight: '0.35rem' }}></i>
-                      Após realizar o pagamento, clique em <strong>"Confirmar Pagamento"</strong> para validar.
-                    </div>
-                    <button
-                      className="admin-btn"
-                      style={{ width: '100%', justifyContent: 'center', background: processing ? 'var(--admin-text-sec)' : 'var(--success)', color: 'white', borderColor: processing ? 'var(--admin-text-sec)' : 'var(--success)', padding: '0.7rem' }}
-                      onClick={processPayment}
-                      disabled={processing}
-                    >
-                      {processing ? (
-                        <><i className="fa-solid fa-spinner fa-spin"></i> Processando...</>
-                      ) : (
-                        <><i className="fa-solid fa-check"></i> Confirmar Pagamento</>
-                      )}
-                    </button>
-                  </div>
-                </>
-              )}
-              {paymentStep === 'success' && (
-                <div style={{ padding: '1.5rem 0', textAlign: 'center' }}>
-                  <div style={{ width: 64, height: 64, borderRadius: '50%', background: '#f0fdf4', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 1rem' }}>
-                    <i className="fa-solid fa-check" style={{ fontSize: '1.8rem', color: 'var(--success)' }}></i>
-                  </div>
-                  <h3 style={{ margin: '0 0 0.25rem', color: 'var(--success)' }}>Pagamento Confirmado!</h3>
-                  <p style={{ fontSize: '0.85rem', color: 'var(--admin-text-sec)', marginBottom: '1.25rem' }}>
-                    {sanitizeUserFacingText(showPayment.itemName)} — {formatPreco(showPayment.value)}
-                  </p>
-                  <div style={{ background: '#f9fafb', borderRadius: 10, padding: '0.75rem 1rem', marginBottom: '1.25rem', textAlign: 'left', fontSize: '0.82rem' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
-                      <span style={{ color: 'var(--admin-text-sec)' }}>Data do pagamento</span>
-                      <span style={{ fontWeight: 600 }}>{formatDate(hoje())}</span>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <span style={{ color: 'var(--admin-text-sec)' }}>Status</span>
-                      <span className="status-tag status-pago">Pago</span>
-                    </div>
-                  </div>
-                  <button className="admin-btn" style={{ width: '100%', justifyContent: 'center', background: 'var(--accent)', color: 'white', borderColor: 'var(--accent)', padding: '0.65rem' }} onClick={closePayment}>
-                    <i className="fa-solid fa-check"></i> Concluir
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* PRE-PEDIDO EDIT MODAL */}
       {editPreOrder && selectedOrder && (

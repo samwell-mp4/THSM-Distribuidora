@@ -588,11 +588,11 @@ export default function CentralAnalise({ orders, financial, despesas, produtos, 
       valorItensColocadosTabela += valorTabelaPedido
 
       const retMap = {}
-      ;(o.returnedItems || []).forEach(r => {
-        if (!r) return
-        const k = r.id != null ? String(r.id) : (r.nome || '')
-        retMap[k] = (retMap[k] || 0) + (Number(r.returnedQty || r.qty) || 0)
-      })
+        ; (o.returnedItems || []).forEach(r => {
+          if (!r) return
+          const k = r.id != null ? String(r.id) : (r.nome || '')
+          retMap[k] = (retMap[k] || 0) + (Number(r.returnedQty || r.qty) || 0)
+        })
 
       let devPecasPedido = 0
       let valorDevolvidoPedido = 0
