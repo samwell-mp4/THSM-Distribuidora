@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useRef } from 'react'
-import { supabase, upsertOrder, upsertFinancial, deleteOrder as supabaseDeleteOrder, upsertUser, saveUserViaWebhook, flushPendingOrders, samePhone } from '../lib/supabase'
+import { supabase, upsertOrder, upsertFinancial, deleteOrder as supabaseDeleteOrder, upsertUser, saveUserViaWebhook, flushPendingOrders, samePhone, formatImageUrl } from '../lib/supabase'
 import { compressImageDataUrl } from '../lib/image'
 import { searchMatches } from '../lib/search'
 import AddressForm from '../components/AddressForm'
@@ -186,17 +186,46 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
   }, [shopCart])
 
   const [checkoutLoading, setCheckoutLoading] = useState(false)
+  const [shopCartOpen, setShopCartOpen] = useState(false)
+  const [shopSelectedProd, setShopSelectedProd] = useState(null)
+  const [shopModalQty, setShopModalQty] = useState(1)
+  const [shopImgErrors, setShopImgErrors] = useState({})
+
+  const handleShopImgError = (id) => {
+    setShopImgErrors(prev => ({ ...prev, [id]: true }))
+  }
+
+  const updateShopQty = (prod, rawQty) => {
+    const n = parseInt(rawQty, 10)
+    if (isNaN(n) || n <= 0) {
+      setShopCart(prev => {
+        const next = { ...prev }
+        delete next[prod.id]
+        return next
+      })
+      return
+    }
+    const maxStock = Number(prod.estoque) > 0 ? Number(prod.estoque) : Infinity
+    const clamped = Math.min(n, maxStock)
+    setShopCart(prev => ({ ...prev, [prod.id]: clamped }))
+  }
+
   const handleShopCheckout = async () => {
     const items = Object.entries(shopCart)
       .map(([id, qty]) => {
         const p = produtos.find(x => x.id === id || String(x.id) === String(id))
-        if (!p || qty <= 0) return null
+        const q = Number(qty) || 0
+        if (!p || q <= 0) return null
+        const foto = p.imagem || p.foto || ''
         return {
           id: p.id,
           nome: p.nome || p.displayName,
-          qty,
+          qty: q,
           preco: Number(p.preco) || 0,
-          preco_custo: Number(p.preco_custo) || Number(p.custo) || 0
+          preco_custo: Number(p.preco_custo) || Number(p.custo) || 0,
+          foto,
+          imagem: foto,
+          tipo: 'aprazo'
         }
       })
       .filter(Boolean)
@@ -205,13 +234,23 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
 
     setCheckoutLoading(true)
     const total = items.reduce((s, i) => s + i.qty * i.preco, 0)
-    
+    const orderDate = hoje()
+    const dueObj = new Date(orderDate + 'T12:00:00')
+    dueObj.setDate(dueObj.getDate() + 60)
+    const dueDate = dueObj.toISOString().split('T')[0]
+
     try {
       const order = {
         id: Date.now(),
         user_id: currentUser?.id || null,
         status: 'pendente',
+        pagamento: 'aprazo',
+        total_avista: 0,
+        total_aprazo: total,
+        totalAvista: 0,
+        totalAprazo: total,
         total,
+        vencimento: dueDate,
         items,
         itens: items,
         customer: {
@@ -220,15 +259,47 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
           email: currentUser?.email || '',
           endereco: currentUser?.endereco || {}
         },
-        date: new Date().toISOString()
+        date: orderDate,
+        created_at: new Date().toISOString()
       }
-      
+
+      const finRecords = items.map(item => {
+        const itemVal = Math.round((Number(item.preco) || 0) * (Number(item.qty) || 0) * 100) / 100
+        const costVal = Math.round((Number(item.preco_custo) || 0) * (Number(item.qty) || 0) * 100) / 100
+        return {
+          id: `${order.id}-${item.id}`,
+          orderId: order.id,
+          customerName: currentUser?.nome || '',
+          itemName: item.nome,
+          qty: item.qty,
+          value: itemVal,
+          precoCusto: costVal,
+          dueDate,
+          paidDate: null,
+          status: 'pendente'
+        }
+      })
+
       await upsertOrder(order)
+      if (finRecords.length > 0) {
+        await upsertFinancial(finRecords)
+        setFinancial(prev => {
+          const next = [...finRecords, ...(prev || [])]
+          setLS(LS_FINANCIAL, next)
+          return next
+        })
+      }
+
       setShopCart({})
+      setShopCartOpen(false)
       try { localStorage.removeItem(LS_SHOP_CART) } catch {}
       alert('Pedido realizado com sucesso!')
-      
-      setAllOrders(prev => [normalizeOrder(order), ...prev])
+
+      setAllOrders(prev => {
+        const next = [normalizeOrder(order), ...(prev || [])]
+        setLS(LS_ORDERS, next)
+        return next
+      })
       setTab('pedidos')
     } catch (e) {
       console.error(e)
@@ -853,13 +924,27 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
       </aside>
 
       <main className="admin-content">
-        {tab === 'produtos' && (
+        {tab === 'produtos' && (() => {
+          const shopItemsCount = Object.values(shopCart).reduce((a, b) => a + (Number(b) || 0), 0)
+          const shopTotalAmount = Object.entries(shopCart).reduce((acc, [id, qty]) => {
+            const p = produtos.find(x => x.id === id || String(x.id) === String(id))
+            return acc + (p ? (Number(p.preco) || 0) * (Number(qty) || 0) : 0)
+          }, 0)
+
+          return (
           <div className="admin-section">
             <div className="admin-header-row">
               <div>
                 <h1>Produtos</h1>
                 <p className="admin-subtitle">Catálogo de produtos</p>
               </div>
+              {shopItemsCount > 0 && (
+                <button type="button" className="user-shop-top-cart-btn" onClick={() => setShopCartOpen(true)}>
+                  <i className="fa-solid fa-bag-shopping"></i>
+                  <span>Carrinho ({shopItemsCount})</span>
+                  <strong>{formatPreco(shopTotalAmount)}</strong>
+                </button>
+              )}
             </div>
             <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
               <div className="search-box" style={{ flex: 1, minWidth: 200 }}>
@@ -890,22 +975,77 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
               ) : (
                 <div className="user-shop-grid">
                   {filtered.map((p, idx) => {
-                    const q = shopCart[p.id] || 0
+                    const q = Number(shopCart[p.id]) || 0
+                    const imgSrc = p.imagem || p.foto
+                    const outOfStock = p.estoque != null && Number(p.estoque) <= 0
+                    const lowStock = p.estoque != null && Number(p.estoque) > 0 && Number(p.estoque) <= 5
                     return (
                       <div className="user-shop-card" key={p.id || idx}>
-                        <div className="card-cat">{p.categoria || 'Geral'}</div>
-                        <h4 className="card-name">{p.nome}</h4>
-                        <div className="card-price">{formatPreco(p.preco)}</div>
-                        <div className="card-actions">
-                          {q > 0 ? (
-                            <div className="qty-control">
-                              <button onClick={() => setShopCart(prev => ({ ...prev, [p.id]: prev[p.id] - 1 }))}><i className="fa-solid fa-minus"></i></button>
-                              <span>{q}</span>
-                              <button onClick={() => setShopCart(prev => ({ ...prev, [p.id]: prev[p.id] + 1 }))}><i className="fa-solid fa-plus"></i></button>
-                            </div>
+                        <div className="user-shop-img" onClick={() => { setShopSelectedProd(p); setShopModalQty(q > 0 ? q : 1) }}>
+                          {imgSrc && !shopImgErrors[p.id] ? (
+                            <img src={formatImageUrl(imgSrc)} alt={p.nome} loading="lazy" onError={() => handleShopImgError(p.id)} />
                           ) : (
-                            <button className="btn-add-cart" onClick={() => setShopCart(prev => ({ ...prev, [p.id]: 1 }))}>Adicionar</button>
+                            <div className="user-shop-img-fallback"><i className="fa-solid fa-image"></i></div>
                           )}
+                          <div className="user-shop-badges">
+                            {outOfStock ? (
+                              <span className="shop-badge out">Indisponível</span>
+                            ) : lowStock ? (
+                              <span className="shop-badge low">Últimas {p.estoque}</span>
+                            ) : (
+                              <span className="shop-badge in">Disponível</span>
+                            )}
+                            {p.semDevolucao && <span className="shop-badge nodev">SEM DEVOLUÇÃO</span>}
+                          </div>
+                          {p.categoria && <span className="user-shop-cat-tag">{p.categoria}</span>}
+                        </div>
+                        <div className="user-shop-card-body">
+                          <h4 className="card-name" onClick={() => { setShopSelectedProd(p); setShopModalQty(q > 0 ? q : 1) }}>{p.nome}</h4>
+                          <div className="card-price">{formatPreco(p.preco)}</div>
+                          <div className="card-actions">
+                            {q > 0 ? (
+                              <div className="qty-control">
+                                <button type="button" onClick={() => updateShopQty(p, q - 1)} title="Diminuir"><i className="fa-solid fa-minus"></i></button>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max={Number(p.estoque) > 0 ? Number(p.estoque) : 9999}
+                                  value={q}
+                                  onChange={e => {
+                                    const val = e.target.value
+                                    if (val === '') {
+                                      setShopCart(prev => ({ ...prev, [p.id]: '' }))
+                                      return
+                                    }
+                                    updateShopQty(p, val)
+                                  }}
+                                  onBlur={e => {
+                                    if (!e.target.value || parseInt(e.target.value, 10) <= 0) {
+                                      updateShopQty(p, 0)
+                                    }
+                                  }}
+                                  aria-label="Quantidade"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => updateShopQty(p, q + 1)}
+                                  disabled={Number(p.estoque) > 0 && q >= Number(p.estoque)}
+                                  title="Aumentar"
+                                >
+                                  <i className="fa-solid fa-plus"></i>
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn-add-cart"
+                                onClick={() => updateShopQty(p, 1)}
+                                disabled={outOfStock}
+                              >
+                                <i className="fa-solid fa-plus"></i> {outOfStock ? 'Indisponível' : 'Adicionar'}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     )
@@ -913,29 +1053,182 @@ export default function UserDashboard({ produtos = [], onVoltar, initialOrderId,
                 </div>
               )
             })()}
-            {(() => {
-              const itemsCount = Object.values(shopCart).reduce((a, b) => a + b, 0)
-              const totalAmount = Object.entries(shopCart).reduce((acc, [id, qty]) => {
-                const p = produtos.find(x => x.id === id || String(x.id) === String(id))
-                return acc + (p ? Number(p.preco) * qty : 0)
-              }, 0)
-              
-              if (itemsCount === 0) return null
-              
-              return (
-                <div className="user-shop-cart-bar">
-                  <div className="cart-info">
-                    <span className="cart-count">{itemsCount} iten{itemsCount !== 1 ? 's' : ''}</span>
-                    <span className="cart-total">{formatPreco(totalAmount)}</span>
-                  </div>
-                  <button className="btn-checkout" onClick={handleShopCheckout} disabled={checkoutLoading}>
-                    {checkoutLoading ? 'Processando...' : 'Finalizar Pedido'} <i className="fa-solid fa-arrow-right"></i>
+            {shopItemsCount > 0 && (
+              <div className="user-shop-cart-bar">
+                <div className="cart-info" onClick={() => setShopCartOpen(true)} style={{ cursor: 'pointer' }}>
+                  <span className="cart-count"><i className="fa-solid fa-bag-shopping"></i> {shopItemsCount} {shopItemsCount === 1 ? 'item' : 'itens'}</span>
+                  <span className="cart-total">{formatPreco(shopTotalAmount)}</span>
+                </div>
+                <div className="user-shop-cart-bar-actions">
+                  <button type="button" className="btn-open-cart" onClick={() => setShopCartOpen(true)}>
+                    <i className="fa-solid fa-receipt"></i> Ver Comanda
+                  </button>
+                  <button type="button" className="btn-checkout" onClick={handleShopCheckout} disabled={checkoutLoading}>
+                    {checkoutLoading ? 'Enviando...' : 'Finalizar'} <i className="fa-solid fa-arrow-right"></i>
                   </button>
                 </div>
-              )
-            })()}
+              </div>
+            )}
+
+            {/* Modal de Detalhe do Produto */}
+            {shopSelectedProd && (
+              <div className="admin-overlay" onClick={() => setShopSelectedProd(null)}>
+                <div className="admin-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '460px' }}>
+                  <div className="admin-modal-header">
+                    <h3><i className="fa-solid fa-box"></i> {shopSelectedProd.categoria || 'Produto'}</h3>
+                    <button className="admin-modal-close" onClick={() => setShopSelectedProd(null)}><i className="fa-solid fa-xmark"></i></button>
+                  </div>
+                  <div className="admin-modal-body">
+                    <div className="user-shop-modal-img">
+                      {(shopSelectedProd.imagem || shopSelectedProd.foto) && !shopImgErrors[shopSelectedProd.id] ? (
+                        <img src={formatImageUrl(shopSelectedProd.imagem || shopSelectedProd.foto)} alt={shopSelectedProd.nome} onError={() => handleShopImgError(shopSelectedProd.id)} />
+                      ) : (
+                        <div className="user-shop-img-fallback"><i className="fa-solid fa-image"></i></div>
+                      )}
+                    </div>
+                    <h3 style={{ margin: '0.75rem 0 0.25rem', fontSize: '1.1rem', color: '#0f172a' }}>{shopSelectedProd.nome}</h3>
+                    {shopSelectedProd.descricao && (
+                      <p style={{ fontSize: '0.84rem', color: '#64748b', margin: '0 0 0.75rem', lineHeight: 1.4 }}>{shopSelectedProd.descricao}</p>
+                    )}
+                    <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#2563eb', marginBottom: '1rem' }}>
+                      {formatPreco(shopSelectedProd.preco)}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.6rem 0.85rem', background: '#f8fafc', borderRadius: 10, border: '1px solid #e2e8f0', marginBottom: '1rem' }}>
+                      <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Quantidade:</span>
+                      <div className="qty-control" style={{ width: 'auto', minWidth: 130 }}>
+                        <button type="button" onClick={() => setShopModalQty(prev => Math.max(1, (parseInt(prev, 10) || 1) - 1))}><i className="fa-solid fa-minus"></i></button>
+                        <input
+                          type="number"
+                          min="1"
+                          max={Number(shopSelectedProd.estoque) > 0 ? Number(shopSelectedProd.estoque) : 9999}
+                          value={shopModalQty}
+                          onChange={e => {
+                            const v = e.target.value
+                            if (v === '') { setShopModalQty(''); return }
+                            const n = parseInt(v, 10) || 1
+                            const maxStock = Number(shopSelectedProd.estoque) > 0 ? Number(shopSelectedProd.estoque) : Infinity
+                            setShopModalQty(Math.min(n, maxStock))
+                          }}
+                          onBlur={() => { if (!shopModalQty || parseInt(shopModalQty, 10) <= 0) setShopModalQty(1) }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShopModalQty(prev => {
+                            const cur = parseInt(prev, 10) || 1
+                            const maxStock = Number(shopSelectedProd.estoque) > 0 ? Number(shopSelectedProd.estoque) : Infinity
+                            return Math.min(cur + 1, maxStock)
+                          })}
+                        ><i className="fa-solid fa-plus"></i></button>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-add-cart"
+                      disabled={shopSelectedProd.estoque != null && Number(shopSelectedProd.estoque) <= 0}
+                      onClick={() => {
+                        updateShopQty(shopSelectedProd, parseInt(shopModalQty, 10) || 1)
+                        setShopSelectedProd(null)
+                      }}
+                    >
+                      <i className="fa-solid fa-bag-shopping"></i> Adicionar ao Carrinho ({formatPreco((Number(shopSelectedProd.preco) || 0) * (parseInt(shopModalQty, 10) || 1))})
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Drawer / Modal da Comanda (Carrinho) */}
+            {shopCartOpen && (
+              <div className="admin-overlay" onClick={() => setShopCartOpen(false)}>
+                <div className="admin-modal admin-modal-lg user-shop-cart-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '540px' }}>
+                  <div className="admin-modal-header">
+                    <h3><i className="fa-solid fa-bag-shopping"></i> Minha Comanda ({shopItemsCount} {shopItemsCount === 1 ? 'item' : 'itens'})</h3>
+                    <button className="admin-modal-close" onClick={() => setShopCartOpen(false)}><i className="fa-solid fa-xmark"></i></button>
+                  </div>
+                  <div className="admin-modal-body" style={{ maxHeight: '65vh', overflowY: 'auto' }}>
+                    {shopItemsCount === 0 ? (
+                      <div className="empty" style={{ padding: '2rem 1rem' }}>
+                        <i className="fa-solid fa-cart-plus"></i>
+                        <h3>Seu carrinho está vazio</h3>
+                        <p>Adicione produtos do catálogo para montar sua comanda.</p>
+                      </div>
+                    ) : (
+                      <div className="user-shop-cart-list">
+                        {Object.entries(shopCart).map(([id, qty]) => {
+                          const p = produtos.find(x => String(x.id) === String(id))
+                          const q = Number(qty) || 0
+                          if (!p || q <= 0) return null
+                          const imgSrc = p.imagem || p.foto
+                          return (
+                            <div className="user-shop-cart-row" key={id}>
+                              <div className="user-shop-cart-thumb">
+                                {imgSrc && !shopImgErrors[p.id] ? (
+                                  <img src={formatImageUrl(imgSrc)} alt={p.nome} onError={() => handleShopImgError(p.id)} />
+                                ) : (
+                                  <div className="user-shop-img-fallback"><i className="fa-solid fa-image"></i></div>
+                                )}
+                              </div>
+                              <div className="user-shop-cart-info">
+                                <div className="user-shop-cart-name">{p.nome}</div>
+                                <div className="user-shop-cart-unit">{formatPreco(p.preco)} un.</div>
+                              </div>
+                              <div className="qty-control user-shop-cart-qty">
+                                <button type="button" onClick={() => updateShopQty(p, q - 1)}><i className="fa-solid fa-minus"></i></button>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max={Number(p.estoque) > 0 ? Number(p.estoque) : 9999}
+                                  value={q}
+                                  onChange={e => updateShopQty(p, e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => updateShopQty(p, q + 1)}
+                                  disabled={Number(p.estoque) > 0 && q >= Number(p.estoque)}
+                                ><i className="fa-solid fa-plus"></i></button>
+                              </div>
+                              <div className="user-shop-cart-subtotal">{formatPreco((Number(p.preco) || 0) * q)}</div>
+                              <button type="button" className="user-shop-cart-remove" onClick={() => updateShopQty(p, 0)} title="Remover item">
+                                <i className="fa-solid fa-trash-can"></i>
+                              </button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  {shopItemsCount > 0 && (
+                    <div className="user-shop-cart-modal-footer">
+                      <div className="user-shop-cart-summary">
+                        <span>Total da Comanda</span>
+                        <strong>{formatPreco(shopTotalAmount)}</strong>
+                      </div>
+                      <div className="user-shop-cart-footer-btns">
+                        <button
+                          type="button"
+                          className="admin-btn admin-btn-sec"
+                          onClick={() => { if (confirm('Limpar todos os itens do carrinho?')) setShopCart({}) }}
+                        >
+                          <i className="fa-solid fa-trash"></i> Limpar
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-checkout"
+                          onClick={handleShopCheckout}
+                          disabled={checkoutLoading}
+                          style={{ flex: 1 }}
+                        >
+                          {checkoutLoading ? 'Processando...' : 'Finalizar Pedido'} <i className="fa-solid fa-check"></i>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
-        )}
+          )
+        })()}
 
         {tab === 'pedidos' && (
           <div className="admin-section">
