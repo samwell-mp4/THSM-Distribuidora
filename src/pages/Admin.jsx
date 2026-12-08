@@ -950,8 +950,22 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     const order = orders.find(o => String(o.id) === String(orderId))
     if (!order) return
     if (!confirm('Deseja voltar este pedido para Entregues?')) return
+    const baseAllItems = getOrderBaseItems(order, produtosAtuais)
+    const activeItems = (Array.isArray(order.items) && order.items.length > 0) ? order.items : baseAllItems
+    const needsRecalc = (!Array.isArray(order.items) || order.items.length === 0) || (Number(order.total) === 0 && activeItems.length > 0 && !order.isBrinde)
+    const calcAvista = needsRecalc ? Math.round(activeItems.filter(i => i.tipo === 'avista').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAvista
+    const calcAprazo = needsRecalc ? Math.round(activeItems.filter(i => i.tipo === 'aprazo').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAprazo
+    const calcTotal = needsRecalc ? Math.round((calcAvista + calcAprazo) * 100) / 100 : order.total
     const updated = {
       ...order,
+      items: activeItems,
+      itens: activeItems,
+      originalItems: baseAllItems.length > 0 ? baseAllItems : activeItems,
+      totalAvista: calcAvista,
+      totalAprazo: calcAprazo,
+      total: calcTotal,
+      isDevolucaoTotal: false,
+      motivo_zerado: null,
       status: 'entregue',
       isFinalizado: false,
       lastModified: Date.now(),
@@ -1001,6 +1015,9 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
       status: 'acerto',
       status_pagamento: 'em_aberto',
       isFinalizado: false,
+      isDevolucaoTotal: false,
+      isBrinde: false,
+      motivo_zerado: null,
       isCalote: false,
       calotePecas: 0,
       caloteTotalCusto: 0,
@@ -1981,9 +1998,10 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     const caloteCustoVal = isNowCalote ? (order.caloteTotalCusto || activeItems.reduce((s, i) => s + ((Number(i.preco_custo) || getItemCost(i, produtosAtuais) || 0) * (Number(i.qty) || 0)), 0)) : 0
     const caloteVendaVal = isNowCalote ? (order.caloteTotalVenda || activeItems.reduce((s, i) => s + ((Number(i.preco) || 0) * (Number(i.qty) || 0)), 0) || order.total || order.totalOriginal || 0) : 0
 
-    const restoredAvista = isRevertingPreAcerto ? Math.round(activeItems.filter(i => i.tipo === 'avista').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAvista
-    const restoredAprazo = isRevertingPreAcerto ? Math.round(activeItems.filter(i => i.tipo === 'aprazo').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAprazo
-    const restoredTotal = isRevertingPreAcerto ? Math.round((restoredAvista + restoredAprazo) * 100) / 100 : order.total
+    const needsTotalRecalc = isRevertingPreAcerto || !Array.isArray(order.items) || order.items.length === 0 || (Number(order.total) === 0 && activeItems.length > 0 && !order.isBrinde)
+    const restoredAvista = needsTotalRecalc ? Math.round(activeItems.filter(i => i.tipo === 'avista').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAvista
+    const restoredAprazo = needsTotalRecalc ? Math.round(activeItems.filter(i => i.tipo === 'aprazo').reduce((s, i) => s + (Number(i.preco) || 0) * (Number(i.qty) || 0), 0) * 100) / 100 : order.totalAprazo
+    const restoredTotal = needsTotalRecalc ? Math.round((restoredAvista + restoredAprazo) * 100) / 100 : order.total
 
     let updated = {
       ...order,
@@ -1992,6 +2010,8 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
       originalItems: baseAllItems.length > 0 ? baseAllItems : activeItems,
       status,
       isCalote: isNowCalote,
+      isDevolucaoTotal: needsTotalRecalc ? false : order.isDevolucaoTotal,
+      motivo_zerado: needsTotalRecalc ? null : order.motivo_zerado,
       motivoEncerramento: isNowCalote ? 'calote_100' : (isNowCaloteParcial ? 'calote_parcial' : null),
       calotePecas: calotePecasVal,
       caloteTotalCusto: caloteCustoVal,
