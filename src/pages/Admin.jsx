@@ -9801,6 +9801,35 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                         <strong style={{ fontSize: '1.15rem', color: '#475569' }}>{formatPreco(totalVenda)}</strong>
                       </div>
                       <div style={{ background: 'white', padding: '0.55rem 0.65rem', borderRadius: '8px', border: '1px solid #fecdd3' }}>
+                        <span style={{ fontSize: '0.72rem', color: '#1e40af', fontWeight: 600, display: 'block' }}>Recebimento</span>
+                        <strong style={{ fontSize: '1.15rem', color: '#16a34a' }}>R$ 0,00</strong>
+                      </div>
+                    </div>
+
+                    <div style={{ background: 'white', borderRadius: '8px', border: '1px solid #fecdd3', padding: '0.65rem 0.75rem', marginBottom: '0.85rem' }}>
+                      <p style={{ fontSize: '0.78rem', fontWeight: 700, color: '#991b1b', margin: '0 0 0.5rem 0' }}>
+                        <i className="fa-solid fa-boxes-stacked"></i> Selecione as unidades caloteadas (perda) e devolvidas:
+                      </p>
+                      <div style={{ maxHeight: '240px', overflowY: 'auto' }}>
+                        {modalBase.map((i, idx) => {
+                          const key = i.id != null ? String(i.id) : (i.nome ? String(i.nome) : String(idx))
+                          const maxQty = Number(i.qty) || 0
+                          const userCaloteVal = deliveryCaloteQuantities[key] !== undefined ? deliveryCaloteQuantities[key] : maxQty
+                          const caloteQty = Math.max(0, Math.min(maxQty, Number(userCaloteVal) || 0))
+                          const devolvidoQty = Math.max(0, maxQty - caloteQty)
+                          const isAllLost = caloteQty === maxQty
+                          const isAllReturned = caloteQty === 0
+
+                          const currentCost = deliveryItemCosts[key] !== undefined ? deliveryItemCosts[key] : (i.preco_custo ?? (getItemCost(i, produtosAtuais) || ''))
+                          const currentCostNum = Number(String(currentCost).replace(',', '.')) || 0
+                          const currentPrice = deliveryItemPrices[key] !== undefined ? deliveryItemPrices[key] : (i.preco ?? '')
+                          const currentPriceNum = Number(String(currentPrice).replace(',', '.')) || 0
+
+                          return (
+                            <div key={key} style={{ padding: '0.55rem 0.4rem', borderBottom: '1px solid #fee2e2', background: isAllReturned ? '#f0fdf4' : 'transparent', borderRadius: '6px', marginBottom: '0.35rem' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem', flexWrap: 'wrap', gap: '0.3rem' }}>
+                                <div>
+                                  <strong style={{ fontSize: '0.84rem', color: isAllReturned ? '#166534' : '#1e293b' }}>{i.nome}</strong>
                                   <span style={{ fontSize: '0.74rem', color: 'var(--admin-text-sec)', marginLeft: '0.35rem' }}>(Total entregue: {maxQty} un)</span>
                                 </div>
                                 <div>
