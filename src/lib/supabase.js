@@ -68,6 +68,16 @@ class SupabaseQueryBuilder {
     return this;
   }
 
+  gte(column, value) {
+    this.filters.push({ type: 'gte', column, value });
+    return this;
+  }
+
+  gt(column, value) {
+    this.filters.push({ type: 'gt', column, value });
+    return this;
+  }
+
   or(queryString) {
     this.filters.push({ type: 'or', value: queryString });
     return this;
@@ -438,20 +448,38 @@ async function paginateAll(table, pageSize = 2000, orderCol = null) {
   return all
 }
 
-export async function getAllUsers() {
+export async function getAllUsers(sinceIso = null) {
+  if (sinceIso) {
+    try {
+      const { data, error } = await supabase.from('usuarios').select('*').gte('updated_at', sinceIso)
+      if (!error && Array.isArray(data)) {
+        return data.sort((a, b) => (a.nome || '').localeCompare(b.nome || ''))
+      }
+    } catch {}
+  }
   const data = await paginateAll('usuarios')
   return data.sort((a, b) => (a.nome || '').localeCompare(b.nome || ''))
 }
 
 // ---- ORDERS ----
-export async function getAllOrders() {
+export async function getAllOrders(sinceIso = null) {
   let data = null
-  try {
-    const res = await supabase.from('pedidos').select('*').order('created_at', { ascending: false })
-    if (res && !res.error && Array.isArray(res.data)) {
-      data = res.data
-    }
-  } catch { }
+  if (sinceIso) {
+    try {
+      const res = await supabase.from('pedidos').select('*').gte('updated_at', sinceIso).order('updated_at', { ascending: false })
+      if (res && !res.error && Array.isArray(res.data)) {
+        data = res.data
+      }
+    } catch {}
+  }
+  if (!data) {
+    try {
+      const res = await supabase.from('pedidos').select('*').order('created_at', { ascending: false })
+      if (res && !res.error && Array.isArray(res.data)) {
+        data = res.data
+      }
+    } catch { }
+  }
 
   if (!data) {
     data = await paginateAll('pedidos', 2000)
@@ -617,6 +645,11 @@ if (typeof window !== 'undefined') {
   window.addEventListener('focus', () => { flushPendingOrders() })
 }
 
+const recentOrderWriteMap = new Map()
+function getOrderWriteFingerprint(o) {
+  return `${o.status || ''}|${o.total || 0}|${o.lastModified || o.updatedAt || ''}|${(o.items || []).length}|${(o.returnedItems || []).length}|${o.dataVencimento || ''}|${o.customer?.endereco?.rota || ''}`
+}
+
 export async function upsertOrder(order) {
   if (!order || order.id == null) return true
   const numId = Number(order.id)
@@ -635,6 +668,13 @@ export async function upsertOrder(order) {
     lastModified: order.lastModified || now,
     updatedAt: order.updatedAt || now
   }
+  const fp = getOrderWriteFingerprint(cleanOrder)
+  const prevWrite = recentOrderWriteMap.get(String(numId))
+  if (prevWrite && prevWrite.fp === fp && (now - prevWrite.ts) < 5000) {
+    return true
+  }
+  recentOrderWriteMap.set(String(numId), { fp, ts: now })
+
   const pending = readPendingOrders()
   const idx = pending.findIndex(p => String(p.id) === String(cleanOrder.id))
   if (idx >= 0) {
@@ -643,7 +683,10 @@ export async function upsertOrder(order) {
   }
   const ok = await upsertOrderBatch([orderRecord(cleanOrder)])
   if (ok) removePendingOrder(cleanOrder.id)
-  else queueOrderWrite(cleanOrder)
+  else {
+    recentOrderWriteMap.delete(String(numId))
+    queueOrderWrite(cleanOrder)
+  }
   return ok
 }
 
@@ -678,9 +721,17 @@ export async function upsertOrders(orders) {
     localDel.forEach(id => deletedSet.add(Number(id)))
   } catch { }
 
+  const now = Date.now()
   const seen = new Map()
   orders.forEach(o => {
     if (o && o.id != null && !deletedSet.has(Number(o.id))) {
+      const idStr = String(o.id)
+      const fp = getOrderWriteFingerprint(o)
+      const prevWrite = recentOrderWriteMap.get(idStr)
+      if (prevWrite && prevWrite.fp === fp && (now - prevWrite.ts) < 5000) {
+        return
+      }
+      recentOrderWriteMap.set(idStr, { fp, ts: now })
       seen.set(o.id, o)
     }
   })
@@ -778,7 +829,15 @@ function fixOrder(row) {
 }
 
 // ---- FINANCIAL ----
-export async function getAllFinancial() {
+export async function getAllFinancial(sinceIso = null) {
+  if (sinceIso) {
+    try {
+      const { data, error } = await supabase.from('financeiro').select('*').gte('updated_at', sinceIso)
+      if (!error && Array.isArray(data)) {
+        return data.map(f => f.data || f)
+      }
+    } catch {}
+  }
   const data = await paginateAll('financeiro')
   return (data || []).map(f => f.data || f)
 }
@@ -1021,7 +1080,15 @@ export async function getAllProducts() {
 }
 
 // ---- DESPESAS ----
-export async function getAllDespesas() {
+export async function getAllDespesas(sinceIso = null) {
+  if (sinceIso) {
+    try {
+      const { data, error } = await supabase.from('despesas').select('*').gte('updated_at', sinceIso)
+      if (!error && Array.isArray(data)) {
+        return data.map(f => f.data || f)
+      }
+    } catch {}
+  }
   const data = await paginateAll('despesas')
   return (data || []).map(f => f.data || f)
 }
@@ -1118,15 +1185,16 @@ export async function getSyncStatus() {
 
 export async function syncAllForAdmin(options = {}) {
   const onlyTables = options?.tables ? new Set(options.tables) : null
+  const sinceMap = options?.sinceMap || {}
   const need = (name) => !onlyTables || onlyTables.has(name)
 
   const [orders, financial, users, rotas, products, despesas, rotaEdits, deletedOrderIds] = await Promise.allSettled([
-    need('pedidos') ? getAllOrders() : Promise.resolve(null),
-    need('financeiro') ? getAllFinancial() : Promise.resolve(null),
-    need('usuarios') ? getAllUsers() : Promise.resolve(null),
+    need('pedidos') ? getAllOrders(sinceMap.pedidos || null) : Promise.resolve(null),
+    need('financeiro') ? getAllFinancial(sinceMap.financeiro || null) : Promise.resolve(null),
+    need('usuarios') ? getAllUsers(sinceMap.usuarios || null) : Promise.resolve(null),
     need('rotas_contatos') ? getRotasContatos() : Promise.resolve(null),
     need('produtos') ? getAllProducts() : Promise.resolve(null),
-    need('despesas') ? getAllDespesas() : Promise.resolve(null),
+    need('despesas') ? getAllDespesas(sinceMap.despesas || null) : Promise.resolve(null),
     need('rotas_edits') ? getAllRotaEdits() : Promise.resolve(null),
     need('pedidos_deletados') ? getDeletedOrderIds() : Promise.resolve(null)
   ])

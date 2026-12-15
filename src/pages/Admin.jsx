@@ -892,9 +892,49 @@ const CentralRotas = lazyRetry(() => import('../components/ModuloRotas/CentralRo
 const OrderReportModal = lazyRetry(() => import('../components/OrderReportModal'))
 const TransferOrderModal = lazyRetry(() => import('../components/TransferOrderModal'))
 
+const ADMIN_VALID_TABS = new Set(['dashboard', 'pedidos', 'produtos', 'rotas', 'financeiro', 'usuarios', 'analises', 'leads', 'mapa'])
+const TAB_REQUIRED_TABLES = {
+  pedidos: ['pedidos', 'pedidos_deletados', 'produtos'],
+  produtos: ['produtos'],
+  financeiro: ['financeiro', 'despesas', 'pedidos', 'pedidos_deletados'],
+  usuarios: ['usuarios', 'pedidos', 'pedidos_deletados'],
+  rotas: ['pedidos', 'pedidos_deletados', 'rotas_contatos', 'rotas_edits', 'despesas'],
+  mapa: ['pedidos', 'usuarios'],
+  dashboard: ['pedidos', 'pedidos_deletados', 'financeiro', 'despesas', 'produtos'],
+  analises: ['pedidos', 'pedidos_deletados', 'financeiro', 'despesas', 'produtos', 'usuarios'],
+  leads: []
+}
+
+function getAdminTabFromHash() {
+  try {
+    const hash = window.location.hash.replace(/^#/, '')
+    const parts = hash.split('/').filter(Boolean)
+    if (parts[0] === 'admin' && parts[1] && ADMIN_VALID_TABS.has(parts[1])) {
+      return parts[1]
+    }
+  } catch {}
+  return null
+}
+
 export default function Admin({ produtos, refreshProducts, onVoltar }) {
-  const [tab, setTab] = useState(() => sessionStorage.getItem('thsm_admin_tab') || 'dashboard')
-  useEffect(() => { sessionStorage.setItem('thsm_admin_tab', tab) }, [tab])
+  const [tab, setTab] = useState(() => getAdminTabFromHash() || sessionStorage.getItem('thsm_admin_tab') || 'pedidos')
+  useEffect(() => {
+    sessionStorage.setItem('thsm_admin_tab', tab)
+    try {
+      const targetHash = `#/admin/${tab}`
+      if (window.location.hash !== targetHash && window.location.hash.startsWith('#/admin')) {
+        window.history.replaceState(null, '', targetHash)
+      }
+    } catch {}
+  }, [tab])
+  useEffect(() => {
+    const onHash = () => {
+      const hTab = getAdminTabFromHash()
+      if (hTab) setTab(prev => (prev === hTab ? prev : hTab))
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [adminLocalProds, setAdminLocalProds] = useState(null)
   useEffect(() => { setAdminLocalProds(produtos || []) }, [produtos])
@@ -947,6 +987,19 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   }, [deletedOrderIds])
 
   const [financial, setFinancial] = useState(() => LS.get(STORAGE_FINANCIAL, []))
+  useEffect(() => {
+    idbGet(STORAGE_FINANCIAL).then(cached => {
+      if (Array.isArray(cached) && cached.length > 0) {
+        setFinancial(prev => {
+          if (!prev || prev.length === 0) return cached
+          const map = new Map()
+          cached.forEach(f => { if (f && f.id != null) map.set(f.id, f) })
+          prev.forEach(f => { if (f && f.id != null) map.set(f.id, f) })
+          return Array.from(map.values())
+        })
+      }
+    }).catch(() => {})
+  }, [])
   const [toast, setToast] = useState(null)
 
   const isFinalizada = useCallback((o) => {
@@ -1638,95 +1691,166 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
 
   useEffect(() => { LS.set('thsm_rota_edits', rotaEdits) }, [rotaEdits])
 
-  useEffect(() => {
-    let isSyncing = false
+  const isSyncingRef = useRef(false)
+  const tabRef = useRef(tab)
+  useEffect(() => { tabRef.current = tab }, [tab])
+  const fetchRotasRef = useRef(fetchRotas)
+  useEffect(() => { fetchRotasRef.current = fetchRotas }, [fetchRotas])
+  const refreshProductsRef = useRef(refreshProducts)
+  useEffect(() => { refreshProductsRef.current = refreshProducts }, [refreshProducts])
+  const produtosLenRef = useRef(produtos?.length || 0)
+  useEffect(() => { produtosLenRef.current = produtos?.length || 0 }, [produtos?.length])
+
+  const doSyncForTab = useCallback(async (targetTab, forceFull = false) => {
+    if (isSyncingRef.current) return
+    isSyncingRef.current = true
     const SYNC_VERSIONS_KEY = 'thsm_admin_sync_versions'
+    const SYNC_SINCE_KEY = 'thsm_admin_sync_since'
+    const wantedTables = TAB_REQUIRED_TABLES[targetTab] || TAB_REQUIRED_TABLES.pedidos
 
-    const doSync = async (forceFull = false) => {
-      if (isSyncing) return
-      isSyncing = true
-      try {
-        let tablesToFetch = null
-        let serverTables = null
+    try {
+      if (targetTab === 'leads') {
+        getAllLeads().then(setLeads).catch(() => {})
+      }
 
-        if (!forceFull) {
-          const status = await getSyncStatus()
-          if (status?.tables) {
-            serverTables = status.tables
-            const prevVers = LS.get(SYNC_VERSIONS_KEY, {}) || {}
-            const [idbOrders, idbFin, idbUsers, idbProds] = await Promise.all([
-              idbGet(STORAGE_ORDERS).catch(() => null),
-              idbGet(STORAGE_FINANCIAL).catch(() => null),
-              idbGet('thsm_usuarios').catch(() => null),
-              idbGet('thsm_cached_produtos').catch(() => null)
-            ])
-            const hasCachedOrders = (Array.isArray(idbOrders) && idbOrders.length > 0) || LS.get(STORAGE_ORDERS, []).length > 0
-            const hasCachedFin = (Array.isArray(idbFin) && idbFin.length > 0) || LS.get(STORAGE_FINANCIAL, []).length > 0
-            const hasCachedUsers = (Array.isArray(idbUsers) && idbUsers.length > 0) || LS.get('thsm_usuarios', []).length > 0
-            const currentProdCount = Math.max(produtos?.length || 0, Array.isArray(idbProds) ? idbProds.length : 0)
-            const hasCachedProds = currentProdCount > 5
-            const serverProdCount = serverTables.produtos ? parseInt(String(serverTables.produtos).split(':')[0], 10) : 0
-            const prodCountMismatch = serverProdCount > 0 && currentProdCount < serverProdCount
+      if (wantedTables.length === 0 && !forceFull) {
+        return
+      }
 
-            const changed = []
-            if (prevVers.pedidos !== serverTables.pedidos || !hasCachedOrders) changed.push('pedidos')
-            if (prevVers.financeiro !== serverTables.financeiro || !hasCachedFin) changed.push('financeiro')
-            if (prevVers.usuarios !== serverTables.usuarios || !hasCachedUsers) changed.push('usuarios')
-            if (prevVers.produtos !== serverTables.produtos || !hasCachedProds || prodCountMismatch) changed.push('produtos')
-            if (prevVers.despesas !== serverTables.despesas) changed.push('despesas')
-            if (prevVers.rotas_contatos !== serverTables.rotas_contatos) changed.push('rotas_contatos')
-            if (prevVers.rotas_edits !== serverTables.rotas_edits) changed.push('rotas_edits')
-            if (prevVers.pedidos_deletados !== serverTables.pedidos_deletados) changed.push('pedidos_deletados')
+      let tablesToFetch = forceFull ? wantedTables : null
+      let serverTables = null
+      let serverNowIso = new Date().toISOString()
+      const sinceMap = {}
 
-            if (changed.length === 0) {
-              return // Nada mudou no servidor: 0 KB trafegados!
+      if (!forceFull) {
+        const status = await getSyncStatus()
+        if (status?.tables) {
+          serverTables = status.tables
+          if (status.serverNow) serverNowIso = status.serverNow
+          const prevVers = LS.get(SYNC_VERSIONS_KEY, {}) || {}
+          const prevSince = LS.get(SYNC_SINCE_KEY, {}) || {}
+
+          const [idbOrders, idbFin, idbUsers, idbProds] = await Promise.all([
+            wantedTables.includes('pedidos') ? idbGet(STORAGE_ORDERS).catch(() => null) : Promise.resolve(null),
+            wantedTables.includes('financeiro') ? idbGet(STORAGE_FINANCIAL).catch(() => null) : Promise.resolve(null),
+            wantedTables.includes('usuarios') ? idbGet('thsm_usuarios').catch(() => null) : Promise.resolve(null),
+            wantedTables.includes('produtos') ? idbGet('thsm_cached_produtos').catch(() => null) : Promise.resolve(null)
+          ])
+
+          const hasCachedOrders = (Array.isArray(idbOrders) && idbOrders.length > 0) || LS.get(STORAGE_ORDERS, []).length > 0
+          const hasCachedFin = (Array.isArray(idbFin) && idbFin.length > 0) || LS.get(STORAGE_FINANCIAL, []).length > 0
+          const hasCachedUsers = (Array.isArray(idbUsers) && idbUsers.length > 0) || LS.get('thsm_usuarios', []).length > 0
+          const currentProdCount = Math.max(produtosLenRef.current, Array.isArray(idbProds) ? idbProds.length : 0)
+          const hasCachedProds = currentProdCount > 5
+          const serverProdCount = serverTables.produtos ? parseInt(String(serverTables.produtos).split(':')[0], 10) : 0
+          const prodCountMismatch = serverProdCount > 0 && currentProdCount < serverProdCount
+
+          const changed = []
+          for (const tbl of wantedTables) {
+            if (tbl === 'pedidos') {
+              if (prevVers.pedidos !== serverTables.pedidos || !hasCachedOrders) {
+                changed.push('pedidos')
+                if (hasCachedOrders && prevSince.pedidos) sinceMap.pedidos = prevSince.pedidos
+              }
+            } else if (tbl === 'financeiro') {
+              if (prevVers.financeiro !== serverTables.financeiro || !hasCachedFin) {
+                changed.push('financeiro')
+                if (hasCachedFin && prevSince.financeiro) sinceMap.financeiro = prevSince.financeiro
+              }
+            } else if (tbl === 'usuarios') {
+              if (prevVers.usuarios !== serverTables.usuarios || !hasCachedUsers) {
+                changed.push('usuarios')
+                if (hasCachedUsers && prevSince.usuarios) sinceMap.usuarios = prevSince.usuarios
+              }
+            } else if (tbl === 'produtos') {
+              if (prevVers.produtos !== serverTables.produtos || !hasCachedProds || prodCountMismatch) {
+                changed.push('produtos')
+              }
+            } else if (tbl === 'despesas') {
+              if (prevVers.despesas !== serverTables.despesas) {
+                changed.push('despesas')
+                if (LS.get(STORAGE_DESPESAS, []).length > 0 && prevSince.despesas) sinceMap.despesas = prevSince.despesas
+              }
+            } else if (prevVers[tbl] !== serverTables[tbl]) {
+              changed.push(tbl)
             }
-            tablesToFetch = changed
           }
-        }
 
-        const { orders: o, financial: f, users: u, rotas: r, products: p, despesas: d, rotaEdits: re, deletedOrderIds: serverDel } = await syncAllForAdmin(
-          tablesToFetch ? { tables: tablesToFetch } : {}
-        )
+          if (changed.length === 0) {
+            return // Nada mudou nas tabelas desta aba: 0 KB trafegados!
+          }
+          tablesToFetch = changed
+        } else {
+          tablesToFetch = wantedTables
+        }
+      }
 
-        if (serverDel && serverDel.length) {
-          setDeletedOrderIds(prev => Array.from(new Set([...prev.map(String), ...serverDel.map(String)])))
-          try {
-            const saved = JSON.parse(localStorage.getItem(STORAGE_DELETED_ORDERS) || '[]')
-            const next = Array.from(new Set([...saved.map(String), ...serverDel.map(String)]))
-            localStorage.setItem(STORAGE_DELETED_ORDERS, JSON.stringify(next))
-          } catch {}
-        }
-        if (Array.isArray(re) && re.length) {
-          setRotaEdits(prev => {
-            const map = new Map()
-            re.forEach(edit => map.set(edit.id, edit))
-            prev.forEach(edit => map.set(edit.id, edit))
-            const merged = Array.from(map.values())
-            LS.set('thsm_rota_edits', merged)
-            return merged
-          })
-        }
-        if (Array.isArray(o) && o.length) {
-          const toUpsertLocal = []
-          skipOrdersUploadRef.current = true
-          setOrders(prev => {
-            const del = new Set([
-              ...(deletedOrderIdsRef.current ? Array.from(deletedOrderIdsRef.current).map(String) : []),
-              ...(Array.isArray(serverDel) ? serverDel.map(String) : [])
-            ])
-            const map = new Map()
+      const { orders: o, financial: f, users: u, rotas: r, products: p, despesas: d, rotaEdits: re, deletedOrderIds: serverDel } = await syncAllForAdmin({
+        tables: tablesToFetch,
+        sinceMap
+      })
+
+      const isDeltaOrders = Boolean(sinceMap.pedidos)
+      const isDeltaUsers = Boolean(sinceMap.usuarios)
+
+      if (serverDel && serverDel.length) {
+        setDeletedOrderIds(prev => Array.from(new Set([...prev.map(String), ...serverDel.map(String)])))
+        try {
+          const saved = JSON.parse(localStorage.getItem(STORAGE_DELETED_ORDERS) || '[]')
+          const next = Array.from(new Set([...saved.map(String), ...serverDel.map(String)]))
+          localStorage.setItem(STORAGE_DELETED_ORDERS, JSON.stringify(next))
+        } catch {}
+      }
+      if (Array.isArray(re) && re.length) {
+        setRotaEdits(prev => {
+          const map = new Map()
+          re.forEach(edit => map.set(edit.id, edit))
+          prev.forEach(edit => map.set(edit.id, edit))
+          const merged = Array.from(map.values())
+          LS.set('thsm_rota_edits', merged)
+          return merged
+        })
+      }
+      if (Array.isArray(o) && (o.length > 0 || !isDeltaOrders)) {
+        const toUpsertLocal = []
+        skipOrdersUploadRef.current = true
+        setOrders(prev => {
+          const del = new Set([
+            ...(deletedOrderIdsRef.current ? Array.from(deletedOrderIdsRef.current).map(String) : []),
+            ...(Array.isArray(serverDel) ? serverDel.map(String) : [])
+          ])
+          const map = new Map()
+          if (isDeltaOrders) {
+            // Delta sync: preserve all existing cached orders and merge only modified ones
+            prev.forEach(ord => {
+              if (ord && ord.id != null && !del.has(String(ord.id))) {
+                map.set(String(ord.id), ord)
+              }
+            })
+            o.forEach(remoteOrd => {
+              if (!remoteOrd || remoteOrd.id == null || del.has(String(remoteOrd.id))) return
+              const idStr = String(remoteOrd.id)
+              const localOrd = map.get(idStr)
+              if (!localOrd) {
+                map.set(idStr, remoteOrd)
+                return
+              }
+              const localTime = Number(localOrd.lastModified || localOrd.updatedAt || localOrd.preApprovedAt || localOrd.createdAt || 0)
+              const remoteTime = Number(remoteOrd.lastModified || remoteOrd.updatedAt || remoteOrd.preApprovedAt || remoteOrd.createdAt || 0)
+              if (remoteTime >= localTime) {
+                map.set(idStr, remoteOrd)
+              }
+            })
+          } else {
             o.forEach(ord => {
               if (ord && ord.id != null && !del.has(String(ord.id))) {
                 map.set(String(ord.id), ord)
               }
             })
-
             prev.forEach(localOrd => {
               if (!localOrd || localOrd.id == null) return
               const localIdStr = String(localOrd.id)
               if (del.has(localIdStr)) return
-
               const remoteOrd = map.get(localIdStr)
               if (!remoteOrd) {
                 let isPending = false
@@ -1739,10 +1863,8 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                 }
                 return
               }
-
               const localTime = Number(localOrd.lastModified || localOrd.updatedAt || localOrd.preApprovedAt || localOrd.createdAt || 0)
               const remoteTime = Number(remoteOrd.lastModified || remoteOrd.updatedAt || remoteOrd.preApprovedAt || remoteOrd.createdAt || 0)
-
               if (localTime >= remoteTime) {
                 const preserved = {
                   ...remoteOrd,
@@ -1762,60 +1884,88 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                 }
               }
             })
+          }
 
-            const merged = Array.from(map.values()).filter(ord => !del.has(String(ord.id)))
-            LS.set(STORAGE_ORDERS, merged)
-            return merged
-          })
-          if (toUpsertLocal.length > 0) {
-            upsertOrders(toUpsertLocal).catch(() => {})
-          }
+          const merged = Array.from(map.values()).filter(ord => !del.has(String(ord.id)))
+          LS.set(STORAGE_ORDERS, merged)
+          return merged
+        })
+        if (toUpsertLocal.length > 0) {
+          upsertOrders(toUpsertLocal).catch(() => {})
         }
-        if (Array.isArray(f) && f.length) {
-          setFinancial(prev => {
-            const map = new Map()
-            prev.forEach(fin => map.set(fin.id, fin))
-            f.forEach(fin => map.set(fin.id, fin))
-            const merged = Array.from(map.values())
-            LS.set(STORAGE_FINANCIAL, merged)
-            return merged
-          })
-        }
-        if (Array.isArray(d) && d.length) {
-          setDespesas(prev => {
-            const map = new Map()
-            prev.forEach(des => map.set(des.id, des))
-            d.forEach(des => map.set(des.id, des))
-            const merged = Array.from(map.values())
-            LS.set(STORAGE_DESPESAS, merged)
-            return merged
-          })
-        }
-        if (Array.isArray(u) && u.length) { LS.set('thsm_usuarios', u); setUsuarios(u) }
-        if (Array.isArray(r)) {
-          if (r.length) { setRotas(r) } else { fetchRotas() }
-        }
-        if (Array.isArray(p) && p.length) {
-          if (typeof refreshProducts === 'function') refreshProducts(p)
-        }
-        if (serverTables) {
-          LS.set(SYNC_VERSIONS_KEY, serverTables)
-          if (serverTables.produtos) {
-            try { localStorage.setItem('thsm_cached_produtos_ver', serverTables.produtos) } catch {}
-          }
-        }
-      } catch (e) {
-        console.error('syncAllForAdmin error:', e)
-      } finally {
-        isSyncing = false
-        setSyncingUsers(false)
-        setIsInitialSyncing(false)
       }
+      if (Array.isArray(f) && f.length) {
+        setFinancial(prev => {
+          const map = new Map()
+          prev.forEach(fin => map.set(fin.id, fin))
+          f.forEach(fin => map.set(fin.id, fin))
+          const merged = Array.from(map.values())
+          LS.set(STORAGE_FINANCIAL, merged)
+          return merged
+        })
+      }
+      if (Array.isArray(d) && d.length) {
+        setDespesas(prev => {
+          const map = new Map()
+          prev.forEach(des => map.set(des.id, des))
+          d.forEach(des => map.set(des.id, des))
+          const merged = Array.from(map.values())
+          LS.set(STORAGE_DESPESAS, merged)
+          return merged
+        })
+      }
+      if (Array.isArray(u) && u.length) {
+        if (isDeltaUsers) {
+          setUsuarios(prev => {
+            const map = new Map()
+            ;(prev || []).forEach(usr => { if (usr) map.set(usr.id || usr.telefone, usr) })
+            u.forEach(usr => { if (usr) map.set(usr.id || usr.telefone, usr) })
+            const merged = Array.from(map.values()).sort((a, b) => (a.nome || '').localeCompare(b.nome || ''))
+            LS.set('thsm_usuarios', merged)
+            return merged
+          })
+        } else {
+          LS.set('thsm_usuarios', u)
+          setUsuarios(u)
+        }
+      }
+      if (Array.isArray(r)) {
+        if (r.length) { setRotas(r) } else { fetchRotasRef.current?.() }
+      }
+      if (Array.isArray(p) && p.length) {
+        if (typeof refreshProductsRef.current === 'function') refreshProductsRef.current(p)
+      }
+      if (serverTables && Array.isArray(tablesToFetch)) {
+        const nextVers = { ...(LS.get(SYNC_VERSIONS_KEY, {}) || {}) }
+        const nextSince = { ...(LS.get(SYNC_SINCE_KEY, {}) || {}) }
+        // 5-second safety overlap so no concurrent update is missed
+        const safeSinceIso = new Date(new Date(serverNowIso).getTime() - 5000).toISOString()
+        tablesToFetch.forEach(tbl => {
+          if (serverTables[tbl]) nextVers[tbl] = serverTables[tbl]
+          nextSince[tbl] = safeSinceIso
+        })
+        LS.set(SYNC_VERSIONS_KEY, nextVers)
+        LS.set(SYNC_SINCE_KEY, nextSince)
+        if (tablesToFetch.includes('produtos') && serverTables.produtos) {
+          try { localStorage.setItem('thsm_cached_produtos_ver', serverTables.produtos) } catch {}
+        }
+      }
+    } catch (e) {
+      console.error('syncAllForAdmin error:', e)
+    } finally {
+      isSyncingRef.current = false
+      setSyncingUsers(false)
+      setIsInitialSyncing(false)
     }
+  }, [])
 
-    setSyncingUsers(true)
-    doSync(false)
+  // Sync only tables required by the currently active tab whenever tab changes
+  useEffect(() => {
+    doSyncForTab(tab, false)
+  }, [tab, doSyncForTab])
 
+  // Background polling & visibility sync (only for active tab, using delta sync)
+  useEffect(() => {
     let lastSyncTime = Date.now()
     const isDataSaver = typeof navigator !== 'undefined' && navigator.connection?.saveData
     const pollInterval = setInterval(() => {
@@ -1823,21 +1973,20 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
       if (Date.now() - lastSyncTime < 900000) return // 15 minutes interval
       lastSyncTime = Date.now()
-      doSync(false)
+      doSyncForTab(tabRef.current, false)
     }, 900000)
 
     const handleVisibilityChange = () => {
       if (isDataSaver) return
       if (typeof document !== 'undefined' && document.visibilityState === 'visible' && Date.now() - lastSyncTime > 180000) {
         lastSyncTime = Date.now()
-        doSync(false)
+        doSyncForTab(tabRef.current, false)
       }
     }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange)
     }
 
-    getAllLeads().then(setLeads).catch(() => { })
       // Reenvia leads salvos localmente (fallback quando site ficou offline)
       ; (async () => {
         try {
@@ -1858,7 +2007,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
         document.removeEventListener('visibilitychange', handleVisibilityChange)
       }
     }
-  }, [])
+  }, [doSyncForTab])
 
   // Auto-expand first rota when rotas load
   useEffect(() => {
@@ -9801,14 +9950,6 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                         <span style={{ fontSize: '0.72rem', color: '#166534', fontWeight: 600, display: 'block' }}>Peças Devolvidas</span>
                         <strong style={{ fontSize: '1.15rem', color: '#16a34a' }}>{totalPecasDevolvidas} un</strong>
                         <span style={{ fontSize: '0.65rem', color: '#15803d', display: 'block' }}>Retornam ao estoque</span>
-                      </div>
-                      <div style={{ background: 'white', padding: '0.55rem 0.65rem', borderRadius: '8px', border: '1px solid #fecdd3' }}>
-                        <span style={{ fontSize: '0.72rem', color: '#047857', fontWeight: 600, display: 'block' }}>Prejuízo Real (Custo)</span>
-                        <strong style={{ fontSize: '1.15rem', color: '#b91c1c' }}>{formatPreco(totalCusto)}</strong>
-                      </div>
-                      <div style={{ background: 'white', padding: '0.55rem 0.65rem', borderRadius: '8px', border: '1px solid #fecdd3' }}>
-                        <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, display: 'block' }}>Faturamento Perdido</span>
-                        <strong style={{ fontSize: '1.15rem', color: '#475569' }}>{formatPreco(totalVenda)}</strong>
                       </div>
                       <div style={{ background: 'white', padding: '0.55rem 0.65rem', borderRadius: '8px', border: '1px solid #fecdd3' }}>
                         <span style={{ fontSize: '0.72rem', color: '#1e40af', fontWeight: 600, display: 'block' }}>Recebimento</span>

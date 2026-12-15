@@ -68,7 +68,8 @@ export async function getSyncStatus() {
     };
     return {
       version: Object.values(tables).join(';'),
-      tables
+      tables,
+      serverNow: new Date().toISOString()
     };
   } catch (err) {
     console.warn('getSyncStatus error:', err.message);
@@ -124,6 +125,10 @@ export async function initDb() {
     await client.query('CREATE INDEX IF NOT EXISTS idx_pedidos_user_id ON pedidos(user_id)');
     await client.query('CREATE INDEX IF NOT EXISTS idx_pedidos_status ON pedidos(status)');
     await client.query('CREATE INDEX IF NOT EXISTS idx_pedidos_created_at ON pedidos(created_at DESC)');
+    await client.query('ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now()');
+    await client.query('CREATE INDEX IF NOT EXISTS idx_pedidos_updated_at ON pedidos(updated_at DESC)');
+    await client.query('ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now()');
+    await client.query('CREATE INDEX IF NOT EXISTS idx_usuarios_updated_at ON usuarios(updated_at DESC)');
 
     // 2b. PEDIDOS DELETADOS (Tombstone Tracking Table: prevents deleted orders from ever resurrecting)
     await client.query(`
@@ -154,6 +159,8 @@ export async function initDb() {
     await client.query('CREATE INDEX IF NOT EXISTS idx_financeiro_order_id ON financeiro(order_id)');
     await client.query('CREATE INDEX IF NOT EXISTS idx_financeiro_status ON financeiro(status)');
     await client.query('CREATE INDEX IF NOT EXISTS idx_financeiro_created_at ON financeiro(created_at DESC)');
+    await client.query('ALTER TABLE financeiro ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now()');
+    await client.query('CREATE INDEX IF NOT EXISTS idx_financeiro_updated_at ON financeiro(updated_at DESC)');
 
     // 4. ROTAS_CONTATOS
     await client.query(`
@@ -217,6 +224,8 @@ export async function initDb() {
       )
     `);
     await client.query('CREATE INDEX IF NOT EXISTS idx_despesas_status ON despesas(status)');
+    await client.query('ALTER TABLE despesas ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now()');
+    await client.query('CREATE INDEX IF NOT EXISTS idx_despesas_updated_at ON despesas(updated_at DESC)');
 
     // 6. LOGIN TOKENS
     await client.query(`
@@ -700,6 +709,14 @@ export async function executeQuery(queryDesc) {
         const col = formatColumn(f.column);
         values.push(f.value);
         whereConds.push(`${col} ILIKE $${values.length}`);
+      } else if (f.type === 'gte') {
+        const col = formatColumn(f.column);
+        values.push(f.value);
+        whereConds.push(`${col} >= $${values.length}`);
+      } else if (f.type === 'gt') {
+        const col = formatColumn(f.column);
+        values.push(f.value);
+        whereConds.push(`${col} > $${values.length}`);
       } else if (f.type === 'or') {
         const orSql = parseOrFilter(f.value);
         if (orSql) whereConds.push(orSql);
@@ -1080,6 +1097,12 @@ export async function executeQuery(queryDesc) {
         });
       }
 
+      const TABLES_WITH_UPDATED_AT = new Set(['pedidos', 'financeiro', 'usuarios', 'despesas', 'produtos', 'jornadas_entrega']);
+      if (TABLES_WITH_UPDATED_AT.has(table)) {
+        const nowIso = new Date().toISOString();
+        rows = rows.map(r => ({ ...r, updated_at: nowIso }));
+      }
+
       const keys = Object.keys(rows[0]);
       const colsStr = keys.map(k => `"${k}"`).join(', ');
 
@@ -1110,7 +1133,9 @@ export async function executeQuery(queryDesc) {
         }
       }
 
-      const sql = `INSERT INTO "${table}" (${colsStr}) VALUES ${valuePlaceholders.join(', ')} ${onConflictClause} RETURNING *`;
+      const needsFullReturn = Boolean(queryDesc.select || single || maybeSingle);
+      const returningClause = needsFullReturn ? 'RETURNING *' : `RETURNING "${conflictCol}"`;
+      const sql = `INSERT INTO "${table}" (${colsStr}) VALUES ${valuePlaceholders.join(', ')} ${onConflictClause} ${returningClause}`;
       
       let res;
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -1156,7 +1181,7 @@ export async function executeQuery(queryDesc) {
       }
 
       if (!data || (isArray && data.length === 0)) {
-        data = inputValues;
+        data = needsFullReturn ? inputValues : [];
       }
       if (single) {
         data = Array.isArray(data) ? data[0] : data;
@@ -1181,7 +1206,13 @@ export async function executeQuery(queryDesc) {
         setPhrases.push(`"${key}" = $${values.length}`);
       }
 
-      const sql = `UPDATE "${table}" SET ${setPhrases.join(', ')} ${whereClause} RETURNING *`;
+      const TABLES_WITH_UPDATED_AT_UPD = new Set(['pedidos', 'financeiro', 'usuarios', 'despesas', 'produtos', 'jornadas_entrega']);
+      if (TABLES_WITH_UPDATED_AT_UPD.has(table) && !keys.includes('updated_at')) {
+        setPhrases.push(`"updated_at" = NOW()`);
+      }
+
+      const needsFullReturn = Boolean(queryDesc.select || single || maybeSingle);
+      const sql = `UPDATE "${table}" SET ${setPhrases.join(', ')} ${whereClause} ${needsFullReturn ? 'RETURNING *' : 'RETURNING id'}`;
       const res = await pool.query(sql, values);
       return { data: res.rows, error: null };
     }
