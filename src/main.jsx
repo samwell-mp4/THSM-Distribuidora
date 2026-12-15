@@ -3,7 +3,14 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
 import ErrorBoundary from './ErrorBoundary.jsx'
-import PwaInstallPrompt from './components/PwaInstallPrompt.jsx'
+
+// Capture PWA install prompt silently so it never pops up for regular users;
+// it is only triggered manually on the dedicated /installapp route.
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault()
+  window.__thsmDeferredInstallPrompt = e
+  window.dispatchEvent(new Event('thsm:install-prompt-ready'))
+})
 
 // Register Service Worker for Android / iOS PWA installability and offline asset caching
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
@@ -29,7 +36,6 @@ createRoot(document.getElementById('root')).render(
   <StrictMode>
     <ErrorBoundary>
       <App />
-      <PwaInstallPrompt />
     </ErrorBoundary>
   </StrictMode>,
 )

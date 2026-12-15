@@ -7,6 +7,7 @@ const UserDashboard = lazyRetry(() => import('./pages/UserDashboard'))
 const KitPage = lazyRetry(() => import('./pages/KitPage'))
 const LandingPage = lazyRetry(() => import('./pages/LandingPage'))
 const NeutralCatalog = lazyRetry(() => import('./pages/NeutralCatalog'))
+const InstallApp = lazyRetry(() => import('./pages/InstallApp'))
 import { supabase, upsertOrder, upsertUser, saveUserViaWebhook, generateLoginToken, consumeLoginToken, flushPendingOrders, normTel, samePhone, formatImageUrl, checkPhoneExists, getSyncStatus } from './lib/supabase'
 import { idbGet, idbSet } from './lib/idb'
 import { searchMatches } from './lib/search'
@@ -117,11 +118,14 @@ function App() {
   const ITEMS_PER_PAGE = 12
 
   const getRouteFromHash = useCallback(() => {
+    const pathname = (window.location.pathname || '/').replace(/\/+$/, '').toLowerCase()
+    if (pathname === '/installapp') return 'installapp'
     if (new URLSearchParams(window.location.search).has('pedido')) return 'userdash'
     if (new URLSearchParams(window.location.search).has('login')) return 'userdash'
     if (new URLSearchParams(window.location.search).has('recover')) return 'catalog'
     const hash = window.location.hash.replace(/^#/, '') || '/'
     const path = hash.replace(/\/+$/, '') || '/'
+    if (path.toLowerCase() === '/installapp') return 'installapp'
     if (path.startsWith('/admin')) return 'admin'
     if (path.startsWith('/minha-conta')) return 'userdash'
     if (path.startsWith('/kit')) return 'kit'
@@ -1223,6 +1227,23 @@ function App() {
     if (digits.length >= 10) {
       checkCustomerPhoneStatus(customer.telefone)
     }
+  }
+
+  // Página dedicada de instalação do PWA (/installapp ou #/installapp)
+  if (route === 'installapp') {
+    const goTo = (hashPath) => {
+      if (window.location.pathname !== '/') {
+        window.history.replaceState({}, '', '/' + '#' + hashPath)
+      } else {
+        window.location.hash = hashPath
+      }
+      setRoute(getRouteFromHash())
+    }
+    return (
+      <Suspense fallback={<div className="loading-container" style={{ padding: '3rem', textAlign: 'center' }}><i className="fa-solid fa-spinner fa-spin fa-2x"></i></div>}>
+        <InstallApp onVoltar={() => goTo('/')} onIrAdmin={() => goTo('/admin/pedidos')} />
+      </Suspense>
+    )
   }
 
   // Landing page
