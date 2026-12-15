@@ -1654,16 +1654,25 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
           if (status?.tables) {
             serverTables = status.tables
             const prevVers = LS.get(SYNC_VERSIONS_KEY, {}) || {}
-            const hasCachedOrders = LS.get(STORAGE_ORDERS, []).length > 0
-            const hasCachedFin = LS.get(STORAGE_FINANCIAL, []).length > 0
-            const hasCachedUsers = LS.get('thsm_usuarios', []).length > 0
-            const hasCachedProds = LS.get('thsm_cached_produtos', []).length > 0
+            const [idbOrders, idbFin, idbUsers, idbProds] = await Promise.all([
+              idbGet(STORAGE_ORDERS).catch(() => null),
+              idbGet(STORAGE_FINANCIAL).catch(() => null),
+              idbGet('thsm_usuarios').catch(() => null),
+              idbGet('thsm_cached_produtos').catch(() => null)
+            ])
+            const hasCachedOrders = (Array.isArray(idbOrders) && idbOrders.length > 0) || LS.get(STORAGE_ORDERS, []).length > 0
+            const hasCachedFin = (Array.isArray(idbFin) && idbFin.length > 0) || LS.get(STORAGE_FINANCIAL, []).length > 0
+            const hasCachedUsers = (Array.isArray(idbUsers) && idbUsers.length > 0) || LS.get('thsm_usuarios', []).length > 0
+            const currentProdCount = Math.max(produtos?.length || 0, Array.isArray(idbProds) ? idbProds.length : 0)
+            const hasCachedProds = currentProdCount > 5
+            const serverProdCount = serverTables.produtos ? parseInt(String(serverTables.produtos).split(':')[0], 10) : 0
+            const prodCountMismatch = serverProdCount > 0 && currentProdCount < serverProdCount
 
             const changed = []
             if (prevVers.pedidos !== serverTables.pedidos || !hasCachedOrders) changed.push('pedidos')
             if (prevVers.financeiro !== serverTables.financeiro || !hasCachedFin) changed.push('financeiro')
             if (prevVers.usuarios !== serverTables.usuarios || !hasCachedUsers) changed.push('usuarios')
-            if (prevVers.produtos !== serverTables.produtos || !hasCachedProds) changed.push('produtos')
+            if (prevVers.produtos !== serverTables.produtos || !hasCachedProds || prodCountMismatch) changed.push('produtos')
             if (prevVers.despesas !== serverTables.despesas) changed.push('despesas')
             if (prevVers.rotas_contatos !== serverTables.rotas_contatos) changed.push('rotas_contatos')
             if (prevVers.rotas_edits !== serverTables.rotas_edits) changed.push('rotas_edits')
@@ -4792,37 +4801,37 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     delete updated._new
 
     // Immediate optimistic update in Admin
+    let nextFullList = []
     setAdminLocalProds(prev => {
       const list = prev || produtos || []
       const idx = list.findIndex(x => x.id === id)
       if (idx >= 0) {
         const next = [...list]
         next[idx] = updated
+        nextFullList = next
         return next
       }
-      return [updated, ...list]
+      nextFullList = [updated, ...list]
+      return nextFullList
     })
 
-    // Also update cached products in localStorage
-    try {
-      const cached = JSON.parse(localStorage.getItem('thsm_cached_produtos') || '[]')
-      const cIdx = cached.findIndex(x => x.id === id)
-      if (cIdx >= 0) cached[cIdx] = updated
-      else cached.unshift(updated)
-      localStorage.setItem('thsm_cached_produtos', JSON.stringify(cached))
-    } catch { }
+    // Also update cached products safely (using full list, never overwriting with just 1 item)
+    if (nextFullList.length > 0) {
+      idbSet('thsm_cached_produtos', nextFullList).catch(() => {})
+      try { localStorage.setItem('thsm_cached_produtos', JSON.stringify(nextFullList)) } catch {}
+    }
 
     const payload = { [id]: updated }
     await upsertProducts(payload)
     showToast('Produto salvo com sucesso!')
     if (editingProd) setEditingProd(null)
-    if (typeof refreshProducts === 'function') refreshProducts()
+    if (typeof refreshProducts === 'function') refreshProducts(null, true)
   }
 
   const updateMultipleProducts = async (payload) => {
     await upsertProducts(payload)
     showToast('Produtos atualizados!')
-    if (typeof refreshProducts === 'function') refreshProducts()
+    if (typeof refreshProducts === 'function') refreshProducts(null, true)
   }
 
   const categoriasProd = useMemo(() => ['TODOS', ...[...new Set([...produtosAtuais.map(p => p.categoria), ...customCategorias].filter(Boolean))].sort()], [produtosAtuais, customCategorias])
@@ -9461,6 +9470,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
           usuarios={allClientesConsolidados}
           financial={financial.filter(f => String(f.orderId) === String(showOrderDetail.id))}
           produtos={produtosAtuais}
+          onRefreshProducts={refreshProducts}
           onClose={() => setShowOrderDetail(null)}
           onStatusChange={(s) => { updateOrderStatus(showOrderDetail.id, s, false, null, showOrderDetail); setShowOrderDetail(null) }}
           onUpdateDue={(due) => updateOrderDue(showOrderDetail.id, due)}
@@ -13343,9 +13353,10 @@ function getOrderRawItems(ord) {
   return []
 }
 
-function OrderDetailModal({ order, financial, produtos, usuarios, onClose, onStatusChange, onUpdateDue, onPreApprovar, onEditAndConfirm, onEditSave, onSyncCusto, onOpenDelivery, onUpdateCustomer, onCancelOrder, onSendWhatsApp, onToggleWhatsAppNotify, onCloneOrder, onRegisterPayment, onToggleTestOrder, listaTodasRotas = [], onCreateNewRoute }) {
+function OrderDetailModal({ order, financial, produtos, onRefreshProducts, usuarios, onClose, onStatusChange, onUpdateDue, onPreApprovar, onEditAndConfirm, onEditSave, onSyncCusto, onOpenDelivery, onUpdateCustomer, onCancelOrder, onSendWhatsApp, onToggleWhatsAppNotify, onCloneOrder, onRegisterPayment, onToggleTestOrder, listaTodasRotas = [], onCreateNewRoute }) {
   const [rejectedItems, setRejectedItems] = useState(new Set())
   const [editMode, setEditMode] = useState(false)
+  const addSearchBoxRef = useRef(null)
   const [copiedComanda, setCopiedComanda] = useState(false)
 
   const handleCopyComanda = () => {
@@ -13724,9 +13735,22 @@ _THSM Distribuidora — Agradecemos a preferência!_`
   const editTotalPieces = editedItems.reduce((s, i) => s + (Number(i.qty) || 0), 0)
 
   const filteredAddProds = useMemo(() => {
-    if (!addSearch) return []
-    return (produtos || []).filter(p => p && (searchMatches(p.nome, addSearch) || searchMatches(p.displayName, addSearch) || searchMatches(p.categoria, addSearch))).slice(0, 15)
+    const list = Array.isArray(produtos) ? produtos.filter(Boolean) : []
+    const q = (addSearch || '').trim()
+    if (!q) return list.slice(0, 20)
+    return list.filter(p => (
+      searchMatches(p.nome, q) ||
+      searchMatches(p.displayName, q) ||
+      searchMatches(p.categoria, q) ||
+      String(p.id || '').includes(q)
+    )).slice(0, 25)
   }, [produtos, addSearch])
+
+  useEffect(() => {
+    if (editMode && (!produtos || produtos.length === 0) && typeof onRefreshProducts === 'function') {
+      onRefreshProducts(null, true)
+    }
+  }, [editMode, produtos, onRefreshProducts])
 
   const filteredPreAddProds = useMemo(() => {
     if (!preAddSearch) return []
@@ -13892,14 +13916,47 @@ _THSM Distribuidora — Agradecemos a preferência!_`
               {editedItems.length === 0 && <p style={{ fontSize: '0.85rem', color: 'var(--admin-text-sec)' }}>Nenhum item no pedido</p>}
             </div>
 
-            <div className="detail-section">
-              <h4><i className="fa-solid fa-plus-circle"></i> Adicionar Produtos</h4>
+            <div className="detail-section" ref={addSearchBoxRef}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                <h4 style={{ margin: 0 }}><i className="fa-solid fa-plus-circle"></i> Adicionar Produtos</h4>
+                {(!produtos || produtos.length === 0) && typeof onRefreshProducts === 'function' && (
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn-sec"
+                    style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }}
+                    onClick={() => onRefreshProducts(null, true)}
+                  >
+                    <i className="fa-solid fa-rotate"></i> Carregar Produtos
+                  </button>
+                )}
+              </div>
               <div className="admin-search-prod" style={{ marginBottom: '0.5rem' }}>
                 <i className="fa-solid fa-search"></i>
-                <input type="text" placeholder="Buscar produto para adicionar..." value={addSearch} onChange={e => setAddSearch(e.target.value)} style={{ width: '100%' }} />
+                <input
+                  type="text"
+                  placeholder="Buscar produto para adicionar..."
+                  value={addSearch}
+                  onFocus={() => {
+                    setTimeout(() => {
+                      addSearchBoxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                    }, 80)
+                  }}
+                  onChange={e => setAddSearch(e.target.value)}
+                  style={{ width: '100%' }}
+                />
+                {addSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setAddSearch('')}
+                    style={{ position: 'absolute', right: '8px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', padding: '4px' }}
+                    title="Limpar busca"
+                  >
+                    <i className="fa-solid fa-xmark"></i>
+                  </button>
+                )}
               </div>
-              {filteredAddProds.length > 0 && (
-                <div style={{ maxHeight: '180px', overflowY: 'auto', border: '1px solid var(--admin-border)', borderRadius: '8px' }}>
+              {filteredAddProds.length > 0 ? (
+                <div style={{ maxHeight: '220px', overflowY: 'auto', border: '1px solid var(--admin-border)', borderRadius: '8px', background: 'white' }}>
                   {filteredAddProds.map(p => {
                     const inCart = addCart[p.id]
                     return (
@@ -13924,7 +13981,7 @@ _THSM Distribuidora — Agradecemos a preferência!_`
                             <button type="button" className="qty-btn-sm" onClick={() => addItemToEdit(p)}><i className="fa-solid fa-plus"></i></button>
                           </div>
                         ) : (
-                          <button className="add-prod-add" onClick={() => addItemToEdit(p)}>
+                          <button type="button" className="add-prod-add" onClick={() => addItemToEdit(p)}>
                             <i className="fa-solid fa-plus"></i> Adicionar
                           </button>
                         )}
@@ -13932,6 +13989,12 @@ _THSM Distribuidora — Agradecemos a preferência!_`
                     )
                   })}
                 </div>
+              ) : (
+                <p style={{ fontSize: '0.78rem', color: 'var(--admin-text-sec)', padding: '0.5rem 0.6rem', background: '#f8fafc', borderRadius: '6px', border: '1px dashed var(--admin-border)' }}>
+                  {(!produtos || produtos.length === 0)
+                    ? 'Carregando catálogo de produtos...'
+                    : `Nenhum produto encontrado para "${addSearch.trim()}".`}
+                </p>
               )}
               {(() => {
                 const addCartItemsList = getAddCartItemsOrdered()
@@ -13981,7 +14044,6 @@ _THSM Distribuidora — Agradecemos a preferência!_`
                   </div>
                 )
               })()}
-              {!addSearch && <p style={{ fontSize: '0.75rem', color: 'var(--admin-text-sec)' }}>Digite o nome do produto para buscá-lo no catálogo</p>}
             </div>
 
             <div className="detail-section">

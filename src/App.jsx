@@ -8,6 +8,7 @@ const KitPage = lazyRetry(() => import('./pages/KitPage'))
 const LandingPage = lazyRetry(() => import('./pages/LandingPage'))
 const NeutralCatalog = lazyRetry(() => import('./pages/NeutralCatalog'))
 import { supabase, upsertOrder, upsertUser, saveUserViaWebhook, generateLoginToken, consumeLoginToken, flushPendingOrders, normTel, samePhone, formatImageUrl, checkPhoneExists, getSyncStatus } from './lib/supabase'
+import { idbGet, idbSet } from './lib/idb'
 import { searchMatches } from './lib/search'
 import './App.css'
 
@@ -142,8 +143,19 @@ function App() {
     return () => window.removeEventListener('hashchange', onHashChange)
   }, [getRouteFromHash])
 
+  useEffect(() => {
+    if (produtosMerged.length === 0) {
+      idbGet('thsm_cached_produtos').then(cached => {
+        if (Array.isArray(cached) && cached.length > 0) {
+          setProdutosMerged(prev => (prev.length > 0 ? prev : cached))
+        }
+      }).catch(() => {})
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const lastProductsFetchRef = useRef(0)
-  const fetchProductsDB = useCallback(async (preloadedData = null) => {
+  const fetchProductsDB = useCallback(async (preloadedData = null, force = false) => {
     const applyProducts = (list) => {
       const valid = (list || []).filter(p => {
         if (p.deleted) return false
@@ -153,11 +165,13 @@ function App() {
       })
       if (valid.length > 0) {
         setProdutosMerged(valid)
+        idbSet('thsm_cached_produtos', valid).catch(() => {})
         try {
           localStorage.setItem('thsm_cached_produtos', JSON.stringify(valid))
           localStorage.setItem('thsm_cached_produtos_ts', String(Date.now()))
         } catch {}
       }
+      return valid
     }
 
     if (Array.isArray(preloadedData)) {
@@ -167,16 +181,16 @@ function App() {
     }
 
     const now = Date.now()
-    if (now - lastProductsFetchRef.current < 60000) return
+    if (!force && now - lastProductsFetchRef.current < 60000 && produtosMerged.length > 5) return
     lastProductsFetchRef.current = now
 
     try {
-      const cachedRaw = localStorage.getItem('thsm_cached_produtos')
       const cachedVer = localStorage.getItem('thsm_cached_produtos_ver')
-      if (cachedRaw && cachedVer) {
+      if (!force && cachedVer && produtosMerged.length > 5) {
         const status = await getSyncStatus()
         const serverVer = status?.tables?.produtos
-        if (serverVer && serverVer === cachedVer) {
+        const serverCount = serverVer ? parseInt(String(serverVer).split(':')[0], 10) : 0
+        if (serverVer && serverVer === cachedVer && (!serverCount || produtosMerged.length >= serverCount)) {
           return
         }
         const { data } = await supabase.from('produtos').select('*')
@@ -196,7 +210,7 @@ function App() {
         }).catch(() => {})
       }
     }).catch(() => {})
-  }, [])
+  }, [produtosMerged.length])
 
   const getProdVariants = useCallback((p) => {
     if (!p) return {}
