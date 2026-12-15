@@ -366,7 +366,7 @@ app.use((req, res, next) => {
   if (req.method !== 'GET') return next()
   const acceptEncoding = req.headers['accept-encoding'] || ''
   if (!acceptEncoding.includes('gzip')) return next()
-  if (req.path.startsWith('/api/') || req.path.startsWith('/fotos/') || req.path.startsWith('/rest/')) return next()
+  if (req.path.startsWith('/api/') || req.path.startsWith('/fotos/') || req.path.startsWith('/rest/') || req.path === '/sw.js') return next()
   if (!COMPRESSIBLE_EXTS.test(req.path)) return next()
 
   const relPath = req.path.replace(/^\/+/, '')
@@ -414,17 +414,27 @@ app.use('/assets', express.static(path.resolve('dist/assets'), { maxAge: '1y', i
 
 app.use(express.static('dist', {
   setHeaders: (res, filePath) => {
-    if (filePath.endsWith('.html')) {
+    if (filePath.endsWith('.html') || filePath.endsWith('sw.js')) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
       res.setHeader('Pragma', 'no-cache')
       res.setHeader('Expires', '0')
+    } else if (filePath.endsWith('.webmanifest')) {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8')
+      res.setHeader('Cache-Control', 'public, max-age=3600')
     }
   }
 }))
 
 // SPA Fallback: Serve index.html for all client-side routes, while preserving 404 for missing static assets/APIs
 app.get('*', (req, res) => {
-  if (req.path.startsWith('/assets/') || req.path.startsWith('/api/') || req.path.startsWith('/fotos/') || req.path.startsWith('/rest/')) {
+  if (
+    req.path.startsWith('/assets/') ||
+    req.path.startsWith('/api/') ||
+    req.path.startsWith('/fotos/') ||
+    req.path.startsWith('/rest/') ||
+    req.path === '/sw.js' ||
+    req.path === '/manifest.webmanifest'
+  ) {
     return res.status(404).json({ error: 'Not found' })
   }
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
