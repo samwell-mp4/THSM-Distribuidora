@@ -464,6 +464,7 @@ Obrigado pela preferência! 🎉`,
         remaining = order.items.filter(i => (Number(i.qty) || 0) > 0)
       }
       const totalQtyPaid = remaining.reduce((s, i) => s + (Number(i.qty) || 0), 0)
+      const totalQtyReturned = returned.reduce((s, i) => s + (Number(i.returnedQty || i.qty) || 0), 0)
 
       const devolvidosBlock = returned.length > 0
         ? `📦 *ITENS DEVOLVIDOS*\n\n${returned.map(formatReturnedItemRow).join('\n\n')}\n\n`
@@ -492,6 +493,7 @@ Obrigado pela preferência! 🎉`,
           ? extra.totalAcerto
           : (extra.totalComanda != null ? extra.totalComanda : (order.totalAcerto != null ? order.totalAcerto : (order.total || 0)))
       )
+      const valorVendidoNum = Math.max(0, Math.round((totalOriginalNum - totalDevolvidoNum) * 100) / 100)
 
       const pm = (order.paymentMethod || extra.paymentMethod || 'pix').toLowerCase()
       const splits = order.paymentSplits || extra.paymentSplits || {}
@@ -535,8 +537,10 @@ Olá ${nome}, confira o resumo do seu acerto:
 
 ${devolvidosBlock}${pagosBlock}━━━━━━━━━━━━━━━━━━
 📦 *TOTAL DE ITENS PAGOS:* *${totalQtyPaid}*
+📦 *TOTAL DE ITENS DEVOLVIDOS:* *${totalQtyReturned}*
 
-💰 *VALOR TOTAL DA VENDA:* *R$ ${formatBr(totalOriginalNum)}*${totalDevolvidoNum > 0 ? `\n📦 *TOTAL DEVOLVIDO:* *- R$ ${formatBr(totalDevolvidoNum)}*` : ''}${descontoNum > 0 ? `\n🏷️ *DESCONTO${descPct ? ` (${descPct}%)` : ''}:* *- R$ ${formatBr(descontoNum)}*` : ''}
+💰 *VALOR TOTAL DA MERCADORIA:* *R$ ${formatBr(totalOriginalNum)}*${totalDevolvidoNum > 0 ? `\n📦 *TOTAL DEVOLVIDO:* *- R$ ${formatBr(totalDevolvidoNum)}*` : ''}
+✅ *VALOR VENDIDO:* *R$ ${formatBr(valorVendidoNum)}*${descontoNum > 0 ? `\n🏷️ *DESCONTO${descPct ? ` (${descPct}%)` : ''}:* *- R$ ${formatBr(descontoNum)}*` : ''}
 💰 *TOTAL DO ACERTO:* *R$ ${formatBr(totalAcertoNum)}*
 ━━━━━━━━━━━━━━━━━━
 💳 *DETALHES DO PAGAMENTO:*
@@ -571,6 +575,7 @@ Você tem até 24 horas para nos informar se houver algum item faltando ou com a
         })
       }
       const totalQtyPaid = remaining.reduce((s, i) => s + (Number(i.qty) || 0), 0)
+      const totalQtyReturned = returned.reduce((s, i) => s + (Number(i.returnedQty || i.qty) || 0), 0)
 
       const devolvidosBlock = returned.length > 0
         ? `📦 *ITENS DEVOLVIDOS*\n\n${returned.map(formatReturnedItemRow).join('\n\n')}\n\n`
@@ -599,6 +604,7 @@ Você tem até 24 horas para nos informar se houver algum item faltando ou com a
           ? extra.totalAcerto
           : (extra.totalComanda != null ? extra.totalComanda : (order.totalAcerto != null ? order.totalAcerto : (order.total || 0)))
       )
+      const valorVendidoNum = Math.max(0, Math.round((totalOriginalNum - totalDevolvidoNum) * 100) / 100)
 
       const pm = (order.paymentMethod || extra.paymentMethod || 'pix').toLowerCase()
       const splits = order.paymentSplits || extra.paymentSplits || {}
@@ -649,8 +655,10 @@ ${pagosBlock}
 
 ━━━━━━━━━━━━━━━━━━
 📦 *TOTAL DE ITENS PAGOS:* *${totalQtyPaid}*
+📦 *TOTAL DE ITENS DEVOLVIDOS:* *${totalQtyReturned}*
 
-💰 *VALOR TOTAL DA VENDA:* *R$ ${formatBr(totalOriginalNum)}*${totalDevolvidoNum > 0 ? `\n📦 *TOTAL DEVOLVIDO:* *- R$ ${formatBr(totalDevolvidoNum)}*` : ''}${descontoNum > 0 ? `\n🏷️ *DESCONTO${descPct ? ` (${descPct}%)` : ''}:* *- R$ ${formatBr(descontoNum)}*` : ''}
+💰 *VALOR TOTAL DA MERCADORIA:* *R$ ${formatBr(totalOriginalNum)}*${totalDevolvidoNum > 0 ? `\n📦 *TOTAL DEVOLVIDO:* *- R$ ${formatBr(totalDevolvidoNum)}*` : ''}
+✅ *VALOR VENDIDO:* *R$ ${formatBr(valorVendidoNum)}*${descontoNum > 0 ? `\n🏷️ *DESCONTO${descPct ? ` (${descPct}%)` : ''}:* *- R$ ${formatBr(descontoNum)}*` : ''}
 💰 *TOTAL DO ACERTO:* *R$ ${formatBr(totalAcertoNum)}*
 ━━━━━━━━━━━━━━━━━━
 💳 *DETALHES DO PAGAMENTO:*
