@@ -2,7 +2,7 @@ import zlib from 'zlib'
 import express from 'express'
 import fs from 'fs'
 import path from 'path'
-import { initDb, executeQuery, restoreDbData, pool, reconcileOrdersUsersDb, recoverMissingProductPrices } from './db.js'
+import { initDb, executeQuery, restoreDbData, pool, reconcileOrdersUsersDb, recoverMissingProductPrices, getSyncStatus } from './db.js'
 
 // Initialize database schema
 initDb().catch(err => console.error('Database initialization error:', err));
@@ -18,7 +18,7 @@ app.use((req, res, next) => {
 
   const originalSend = res.send.bind(res)
   res.send = function (body) {
-    if (res.headersSent) return originalSend(body)
+    if (res.headersSent || res.getHeader('Content-Encoding')) return originalSend(body)
 
     if (body && (typeof body === 'string' || Buffer.isBuffer(body))) {
       const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8')
@@ -224,6 +224,13 @@ app.get('/api/test-db', async (req, res) => {
   }
 })
 
+// Lightweight sync version check (~180 bytes) to avoid downloading MBs when nothing changed
+app.get('/api/sync-version', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate')
+  const status = await getSyncStatus()
+  res.json(status)
+})
+
 // DB Query Proxy Endpoint
 app.post('/api/db', async (req, res) => {
   try {
@@ -350,6 +357,60 @@ app.post('/api/criar-usuario', async (req, res) => {
     res.status(500).json({ error: err.message })
   }
 })
+
+// Gzip-compressed static asset serving with immutable cache for hashed /assets/*
+const staticGzipCache = new Map()
+const COMPRESSIBLE_EXTS = /\.(js|css|html|json|svg|txt|csv)$/i
+
+app.use((req, res, next) => {
+  if (req.method !== 'GET') return next()
+  const acceptEncoding = req.headers['accept-encoding'] || ''
+  if (!acceptEncoding.includes('gzip')) return next()
+  if (req.path.startsWith('/api/') || req.path.startsWith('/fotos/') || req.path.startsWith('/rest/')) return next()
+  if (!COMPRESSIBLE_EXTS.test(req.path)) return next()
+
+  const relPath = req.path.replace(/^\/+/, '')
+  const filePath = path.resolve('dist', relPath)
+  if (!filePath.startsWith(path.resolve('dist')) || !fs.existsSync(filePath)) return next()
+  try {
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile() || stat.size < 1024) return next()
+
+    const isImmutableAsset = req.path.startsWith('/assets/')
+    let gz = staticGzipCache.get(filePath)
+    if (!gz || gz.mtimeMs !== stat.mtimeMs) {
+      const raw = fs.readFileSync(filePath)
+      const compressed = zlib.gzipSync(raw, { level: 6 })
+      gz = { compressed, mtimeMs: stat.mtimeMs }
+      if (staticGzipCache.size < 200) staticGzipCache.set(filePath, gz)
+    }
+
+    const ext = path.extname(filePath).toLowerCase()
+    const mime = ext === '.js' ? 'application/javascript; charset=utf-8'
+      : ext === '.css' ? 'text/css; charset=utf-8'
+      : ext === '.html' ? 'text/html; charset=utf-8'
+      : ext === '.json' ? 'application/json; charset=utf-8'
+      : ext === '.svg' ? 'image/svg+xml'
+      : 'text/plain; charset=utf-8'
+
+    res.setHeader('Content-Type', mime)
+    res.setHeader('Content-Encoding', 'gzip')
+    res.setHeader('Vary', 'Accept-Encoding')
+    res.setHeader('Content-Length', gz.compressed.length)
+    if (isImmutableAsset) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+    } else if (ext === '.html') {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=86400')
+    }
+    return res.send(gz.compressed)
+  } catch {
+    return next()
+  }
+})
+
+app.use('/assets', express.static(path.resolve('dist/assets'), { maxAge: '1y', immutable: true }))
 
 app.use(express.static('dist', {
   setHeaders: (res, filePath) => {

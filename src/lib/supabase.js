@@ -1095,26 +1095,50 @@ export async function deleteProducts(ids) {
   }
 }
 
-export async function syncAllForAdmin() {
+export async function getOrderById(orderId) {
+  if (orderId == null) return null
+  try {
+    const { data, error } = await supabase.from('pedidos').select('*').eq('id', Number(orderId)).maybeSingle()
+    if (error || !data) return null
+    return fixOrder(data)
+  } catch {
+    return null
+  }
+}
+
+export async function getSyncStatus() {
+  try {
+    const res = await fetch('/api/sync-version', { cache: 'no-store' })
+    if (!res.ok) return null
+    return await res.json()
+  } catch {
+    return null
+  }
+}
+
+export async function syncAllForAdmin(options = {}) {
+  const onlyTables = options?.tables ? new Set(options.tables) : null
+  const need = (name) => !onlyTables || onlyTables.has(name)
+
   const [orders, financial, users, rotas, products, despesas, rotaEdits, deletedOrderIds] = await Promise.allSettled([
-    getAllOrders(),
-    getAllFinancial(),
-    getAllUsers(),
-    getRotasContatos(),
-    getAllProducts(),
-    getAllDespesas(),
-    getAllRotaEdits(),
-    getDeletedOrderIds()
+    need('pedidos') ? getAllOrders() : Promise.resolve(null),
+    need('financeiro') ? getAllFinancial() : Promise.resolve(null),
+    need('usuarios') ? getAllUsers() : Promise.resolve(null),
+    need('rotas_contatos') ? getRotasContatos() : Promise.resolve(null),
+    need('produtos') ? getAllProducts() : Promise.resolve(null),
+    need('despesas') ? getAllDespesas() : Promise.resolve(null),
+    need('rotas_edits') ? getAllRotaEdits() : Promise.resolve(null),
+    need('pedidos_deletados') ? getDeletedOrderIds() : Promise.resolve(null)
   ])
   return {
-    orders: orders.status === 'fulfilled' ? orders.value : [],
-    financial: financial.status === 'fulfilled' ? financial.value : [],
-    users: users.status === 'fulfilled' ? users.value : [],
-    rotas: rotas.status === 'fulfilled' ? rotas.value : [],
-    products: products.status === 'fulfilled' ? products.value : [],
-    despesas: despesas.status === 'fulfilled' ? despesas.value : [],
-    rotaEdits: rotaEdits.status === 'fulfilled' ? rotaEdits.value : [],
-    deletedOrderIds: deletedOrderIds.status === 'fulfilled' ? deletedOrderIds.value : []
+    orders: orders.status === 'fulfilled' ? orders.value : null,
+    financial: financial.status === 'fulfilled' ? financial.value : null,
+    users: users.status === 'fulfilled' ? users.value : null,
+    rotas: rotas.status === 'fulfilled' ? rotas.value : null,
+    products: products.status === 'fulfilled' ? products.value : null,
+    despesas: despesas.status === 'fulfilled' ? despesas.value : null,
+    rotaEdits: rotaEdits.status === 'fulfilled' ? rotaEdits.value : null,
+    deletedOrderIds: deletedOrderIds.status === 'fulfilled' ? deletedOrderIds.value : null
   }
 }
 

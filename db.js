@@ -8,6 +8,77 @@ pg.types.setTypeParser(pg.types.builtins.INT8, (val) => parseInt(val, 10));
 // Parse Postgres numeric as JS float
 pg.types.setTypeParser(pg.types.builtins.NUMERIC, (val) => parseFloat(val));
 
+const SYNC_BOOT_TS = Date.now();
+const tableWriteVersions = {
+  pedidos: SYNC_BOOT_TS,
+  financeiro: SYNC_BOOT_TS,
+  usuarios: SYNC_BOOT_TS,
+  produtos: SYNC_BOOT_TS,
+  despesas: SYNC_BOOT_TS,
+  rotas_contatos: SYNC_BOOT_TS,
+  rotas_edits: SYNC_BOOT_TS,
+  pedidos_deletados: SYNC_BOOT_TS,
+  jornadas_entrega: SYNC_BOOT_TS
+};
+
+function bumpTableVersion(table) {
+  if (!table) return;
+  tableWriteVersions[table] = Date.now() + Math.random();
+}
+
+function stripHeavyOrderPhotos(row) {
+  if (!row || !row.data || typeof row.data !== 'object') return row;
+  const d = row.data;
+  const hasHeavyId = typeof d.identityPhoto === 'string' && d.identityPhoto.startsWith('data:') && d.identityPhoto.length > 500;
+  const hasHeavyAddr = typeof d.addressProof === 'string' && d.addressProof.startsWith('data:') && d.addressProof.length > 500;
+  if (!hasHeavyId && !hasHeavyAddr) return row;
+  return {
+    ...row,
+    data: {
+      ...d,
+      ...(hasHeavyId ? { identityPhoto: '__lazy_photo__' } : {}),
+      ...(hasHeavyAddr ? { addressProof: '__lazy_photo__' } : {})
+    }
+  };
+}
+
+export async function getSyncStatus() {
+  try {
+    const res = await pool.query(`
+      SELECT
+        (SELECT COUNT(*)::text || ':' || COALESCE(MAX(created_at)::text, '') FROM pedidos) AS pedidos_db,
+        (SELECT COUNT(*)::text || ':' || COALESCE(MAX(created_at)::text, '') FROM usuarios) AS usuarios_db,
+        (SELECT COUNT(*)::text || ':' || COALESCE(MAX(updated_at)::text, '') FROM produtos) AS produtos_db,
+        (SELECT COUNT(*)::text FROM financeiro) AS financeiro_db,
+        (SELECT COUNT(*)::text FROM despesas) AS despesas_db,
+        (SELECT COUNT(*)::text FROM rotas_contatos) AS rotas_contatos_db,
+        (SELECT COUNT(*)::text FROM rotas_edits) AS rotas_edits_db,
+        (SELECT COUNT(*)::text FROM pedidos_deletados) AS pedidos_deletados_db
+    `);
+    const r = res.rows[0] || {};
+    const tables = {
+      pedidos: `${r.pedidos_db || ''}|${tableWriteVersions.pedidos}`,
+      usuarios: `${r.usuarios_db || ''}|${tableWriteVersions.usuarios}`,
+      produtos: `${r.produtos_db || ''}|${tableWriteVersions.produtos}`,
+      financeiro: `${r.financeiro_db || ''}|${tableWriteVersions.financeiro}`,
+      despesas: `${r.despesas_db || ''}|${tableWriteVersions.despesas}`,
+      rotas_contatos: `${r.rotas_contatos_db || ''}|${tableWriteVersions.rotas_contatos}`,
+      rotas_edits: `${r.rotas_edits_db || ''}|${tableWriteVersions.rotas_edits}`,
+      pedidos_deletados: `${r.pedidos_deletados_db || ''}|${tableWriteVersions.pedidos_deletados}`
+    };
+    return {
+      version: Object.values(tables).join(';'),
+      tables
+    };
+  } catch (err) {
+    console.warn('getSyncStatus error:', err.message);
+    return {
+      version: String(Date.now()),
+      tables: {}
+    };
+  }
+}
+
 const connectionString = process.env.DATABASE_URL || 'postgres://postgres:Sa03146555!@plug_sales_dispatch_app_thsm_distribuidora_postgress:5432/plug_sales_dispatch_app?sslmode=disable';
 
 export const pool = new pg.Pool({
@@ -554,6 +625,16 @@ export async function executeQuery(queryDesc) {
       if (res.rows.length === 1 && Object.keys(res.rows[0]).length === 1) {
         data = Object.values(res.rows[0])[0];
       }
+      if (name === 'admin_delete_order') {
+        bumpTableVersion('pedidos');
+        bumpTableVersion('financeiro');
+        bumpTableVersion('pedidos_deletados');
+      } else if (name === 'admin_delete_user') {
+        bumpTableVersion('usuarios');
+        bumpTableVersion('pedidos');
+      } else if (name === 'admin_delete_products') {
+        bumpTableVersion('produtos');
+      }
       return { data, error: null };
     } catch (err) {
       console.error(`RPC error for ${name}:`, err.message);
@@ -693,6 +774,9 @@ export async function executeQuery(queryDesc) {
         }
       }
       let data = res.rows;
+      if (table === 'pedidos' && !single && !maybeSingle && !(filters || []).some(f => f.column === 'id')) {
+        data = data.map(stripHeavyOrderPhotos);
+      }
       if (single) {
         if (data.length === 0) {
           return { data: null, error: { message: 'Row not found' } };
@@ -703,6 +787,10 @@ export async function executeQuery(queryDesc) {
       }
 
       return { data, count: countVal, error: null };
+    }
+
+    if (action !== 'select') {
+      bumpTableVersion(table);
     }
 
     if (action === 'insert') {
@@ -812,6 +900,31 @@ export async function executeQuery(queryDesc) {
             rows = rows.map(r => r.user_id && !validUserSet.has(String(r.user_id)) ? { ...r, user_id: null } : r);
           } catch (e) {
             console.error('Error validating pedidos user_ids:', e.message);
+          }
+        }
+
+        // Preserve existing base64 photos if client holds __lazy_photo__ placeholder
+        const lazyIds = rows
+          .filter(r => r?.data?.identityPhoto === '__lazy_photo__' || r?.data?.addressProof === '__lazy_photo__')
+          .map(r => r.id)
+          .filter(Boolean);
+        if (lazyIds.length > 0) {
+          try {
+            const { rows: photoRows } = await pool.query(
+              `SELECT id, data->>'identityPhoto' AS idp, data->>'addressProof' AS adp FROM pedidos WHERE id = ANY($1::bigint[])`,
+              [lazyIds]
+            );
+            const photoMap = new Map(photoRows.map(pr => [String(pr.id), pr]));
+            rows = rows.map(r => {
+              const saved = photoMap.get(String(r.id));
+              if (!saved || !r.data) return r;
+              const nextData = { ...r.data };
+              if (nextData.identityPhoto === '__lazy_photo__') nextData.identityPhoto = saved.idp || '';
+              if (nextData.addressProof === '__lazy_photo__') nextData.addressProof = saved.adp || '';
+              return { ...r, data: nextData };
+            });
+          } catch (e) {
+            console.warn('Error preserving lazy photos on upsert:', e.message);
           }
         }
       }

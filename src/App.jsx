@@ -7,7 +7,7 @@ const UserDashboard = lazyRetry(() => import('./pages/UserDashboard'))
 const KitPage = lazyRetry(() => import('./pages/KitPage'))
 const LandingPage = lazyRetry(() => import('./pages/LandingPage'))
 const NeutralCatalog = lazyRetry(() => import('./pages/NeutralCatalog'))
-import { supabase, upsertOrder, upsertUser, saveUserViaWebhook, generateLoginToken, consumeLoginToken, flushPendingOrders, normTel, samePhone, formatImageUrl, checkPhoneExists } from './lib/supabase'
+import { supabase, upsertOrder, upsertUser, saveUserViaWebhook, generateLoginToken, consumeLoginToken, flushPendingOrders, normTel, samePhone, formatImageUrl, checkPhoneExists, getSyncStatus } from './lib/supabase'
 import { searchMatches } from './lib/search'
 import './App.css'
 
@@ -142,18 +142,59 @@ function App() {
     return () => window.removeEventListener('hashchange', onHashChange)
   }, [getRouteFromHash])
 
-  const fetchProductsDB = useCallback(() => {
-    supabase.from('produtos').select('*').then(({ data }) => {
-      if (!data?.length) return
-      
-      const valid = data.filter(p => {
+  const lastProductsFetchRef = useRef(0)
+  const fetchProductsDB = useCallback(async (preloadedData = null) => {
+    const applyProducts = (list) => {
+      const valid = (list || []).filter(p => {
         if (p.deleted) return false
         if (!p.id || String(p.id).trim() === '') return false
         if (!p.nome || String(p.nome).trim() === '') return false
         return true
       })
-      setProdutosMerged(valid)
-      try { localStorage.setItem('thsm_cached_produtos', JSON.stringify(valid)) } catch {}
+      if (valid.length > 0) {
+        setProdutosMerged(valid)
+        try {
+          localStorage.setItem('thsm_cached_produtos', JSON.stringify(valid))
+          localStorage.setItem('thsm_cached_produtos_ts', String(Date.now()))
+        } catch {}
+      }
+    }
+
+    if (Array.isArray(preloadedData)) {
+      applyProducts(preloadedData)
+      lastProductsFetchRef.current = Date.now()
+      return
+    }
+
+    const now = Date.now()
+    if (now - lastProductsFetchRef.current < 60000) return
+    lastProductsFetchRef.current = now
+
+    try {
+      const cachedRaw = localStorage.getItem('thsm_cached_produtos')
+      const cachedVer = localStorage.getItem('thsm_cached_produtos_ver')
+      if (cachedRaw && cachedVer) {
+        const status = await getSyncStatus()
+        const serverVer = status?.tables?.produtos
+        if (serverVer && serverVer === cachedVer) {
+          return
+        }
+        const { data } = await supabase.from('produtos').select('*')
+        if (data?.length) {
+          applyProducts(data)
+          if (serverVer) try { localStorage.setItem('thsm_cached_produtos_ver', serverVer) } catch {}
+        }
+        return
+      }
+    } catch {}
+
+    supabase.from('produtos').select('*').then(({ data }) => {
+      if (data?.length) {
+        applyProducts(data)
+        getSyncStatus().then(st => {
+          if (st?.tables?.produtos) try { localStorage.setItem('thsm_cached_produtos_ver', st.tables.produtos) } catch {}
+        }).catch(() => {})
+      }
     }).catch(() => {})
   }, [])
 
@@ -166,12 +207,16 @@ function App() {
   }, [prodVariants])
 
   useEffect(() => {
-    const onFocus = () => {
+    let lastCheck = Date.now()
+    const onVisChange = () => {
+      if (document.visibilityState !== 'visible') return
+      if (Date.now() - lastCheck < 300000) return // 5 min cooldown on mobile tab switch
+      lastCheck = Date.now()
       fetchProductsDB()
       flushPendingOrders()
     }
-    window.addEventListener('focus', onFocus)
-    return () => window.removeEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisChange)
+    return () => document.removeEventListener('visibilitychange', onVisChange)
   }, [fetchProductsDB])
 
   // Remover lógicas antigas de limpeza do localStorage de produtos

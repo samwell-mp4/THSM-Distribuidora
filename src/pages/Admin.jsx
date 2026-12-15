@@ -5,7 +5,7 @@ import {
   deleteOrder as supabaseDeleteOrder, deleteUserByTelefone, syncContatosToUsuarios, getAllLeads,
   upsertProducts, upsertDespesas, generateLoginToken, getAllRotaEdits, upsertRotaEdits, deleteRotaEdit as supabaseDeleteRotaEdit,
   deleteProducts as supabaseDeleteProducts, flushPendingOrders, deleteOnlyFinancialByOrder, samePhone, normTel, normalizePhoneDigits, formatPhone as formatPhoneHelper,
-  formatImageUrl, reconcileOrdersUsers, saveUserViaWebhook, getRotasContatos
+  formatImageUrl, reconcileOrdersUsers, saveUserViaWebhook, getRotasContatos, getSyncStatus, getOrderById
 } from '../lib/supabase'
 import { compressImageDataUrl, capPhotoSize } from '../lib/image'
 import { idbGet, idbSet } from '../lib/idb'
@@ -1399,12 +1399,18 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
 
   const firstProdsSync = useRef(true)
   const ordersSigRef = useRef(null)
+  const skipOrdersUploadRef = useRef(false)
   useEffect(() => {
     if (isInitialSyncing) return
     if (orders.length === 0) return
     const sig = {}
     orders.forEach(o => { if (o && o.id != null) sig[o.id] = JSON.stringify(o) })
     const prev = ordersSigRef.current
+    if (skipOrdersUploadRef.current) {
+      skipOrdersUploadRef.current = false
+      ordersSigRef.current = sig
+      return
+    }
     let dirty = orders
     if (prev) dirty = orders.filter(o => prev[o.id] !== sig[o.id])
     ordersSigRef.current = sig
@@ -1437,9 +1443,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   }, [financial])
   useEffect(() => {
     LS.set(STORAGE_DESPESAS, despesas)
-    if (isInitialSyncing) return
-    if (despesas.length > 0) upsertDespesas(despesas)
-  }, [despesas, isInitialSyncing])
+  }, [despesas])
 
   const fetchRotas = useCallback(async () => {
     setRotasLoading(true)
@@ -1547,7 +1551,9 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   )
 
   const addRotaEdit = (rota, acao, contato) => {
-    setRotaEdits(prev => [...prev, { id: Date.now() + Math.floor(Math.random() * 1000), rota, acao, contato, created_at: new Date().toISOString() }])
+    const newEdit = { id: Date.now() + Math.floor(Math.random() * 1000), rota, acao, contato, created_at: new Date().toISOString() }
+    setRotaEdits(prev => [...prev, newEdit])
+    upsertRotaEdits([newEdit])
   }
 
   const removeRotaEdit = (id) => {
@@ -1583,9 +1589,9 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     } else if (mode === 'edit') {
       const existingAdd = rotaEditForAdd(rota, jid)
       if (existingAdd) {
-        setRotaEdits(prev => prev.map(e => e.id === existingAdd.id
-          ? { ...e, contato: { ...e.contato, nome: novoNome, telefone: normalized, pushName: novoNome, remoteJid: `${normalized}@s.whatsapp.net`, cidade: novoCidade } }
-          : e))
+        const updatedEdit = { ...existingAdd, contato: { ...existingAdd.contato, nome: novoNome, telefone: normalized, pushName: novoNome, remoteJid: `${normalized}@s.whatsapp.net`, cidade: novoCidade } }
+        setRotaEdits(prev => prev.map(e => e.id === existingAdd.id ? updatedEdit : e))
+        upsertRotaEdits([updatedEdit])
       } else {
         const oldTel = normalizePhone((oldContact?.remoteJid || oldContact?.telefone || '').replace(/@.*/, ''))
         addRotaEdit(rota, 'remover', { nome: oldContact?.pushName || '', telefone: oldTel, remoteJid: oldContact?.remoteJid })
@@ -1630,64 +1636,94 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
     }
   }
 
-  useEffect(() => {
-    if (rotaEdits.length > 0) upsertRotaEdits(rotaEdits)
-  }, [rotaEdits])
   useEffect(() => { LS.set('thsm_rota_edits', rotaEdits) }, [rotaEdits])
 
   useEffect(() => {
     let isSyncing = false
-    const doSync = () => {
+    const SYNC_VERSIONS_KEY = 'thsm_admin_sync_versions'
+
+    const doSync = async (forceFull = false) => {
       if (isSyncing) return
       isSyncing = true
-      syncAllForAdmin().then(({ orders: o, financial: f, users: u, rotas: r, products: p, despesas: d, rotaEdits: re, deletedOrderIds: serverDel }) => {
+      try {
+        let tablesToFetch = null
+        let serverTables = null
+
+        if (!forceFull) {
+          const status = await getSyncStatus()
+          if (status?.tables) {
+            serverTables = status.tables
+            const prevVers = LS.get(SYNC_VERSIONS_KEY, {}) || {}
+            const hasCachedOrders = LS.get(STORAGE_ORDERS, []).length > 0
+            const hasCachedFin = LS.get(STORAGE_FINANCIAL, []).length > 0
+            const hasCachedUsers = LS.get('thsm_usuarios', []).length > 0
+            const hasCachedProds = LS.get('thsm_cached_produtos', []).length > 0
+
+            const changed = []
+            if (prevVers.pedidos !== serverTables.pedidos || !hasCachedOrders) changed.push('pedidos')
+            if (prevVers.financeiro !== serverTables.financeiro || !hasCachedFin) changed.push('financeiro')
+            if (prevVers.usuarios !== serverTables.usuarios || !hasCachedUsers) changed.push('usuarios')
+            if (prevVers.produtos !== serverTables.produtos || !hasCachedProds) changed.push('produtos')
+            if (prevVers.despesas !== serverTables.despesas) changed.push('despesas')
+            if (prevVers.rotas_contatos !== serverTables.rotas_contatos) changed.push('rotas_contatos')
+            if (prevVers.rotas_edits !== serverTables.rotas_edits) changed.push('rotas_edits')
+            if (prevVers.pedidos_deletados !== serverTables.pedidos_deletados) changed.push('pedidos_deletados')
+
+            if (changed.length === 0) {
+              return // Nada mudou no servidor: 0 KB trafegados!
+            }
+            tablesToFetch = changed
+          }
+        }
+
+        const { orders: o, financial: f, users: u, rotas: r, products: p, despesas: d, rotaEdits: re, deletedOrderIds: serverDel } = await syncAllForAdmin(
+          tablesToFetch ? { tables: tablesToFetch } : {}
+        )
+
         if (serverDel && serverDel.length) {
-          setDeletedOrderIds(prev => {
-            const next = Array.from(new Set([...prev.map(String), ...serverDel.map(String)]))
-            return next
-          })
+          setDeletedOrderIds(prev => Array.from(new Set([...prev.map(String), ...serverDel.map(String)])))
           try {
             const saved = JSON.parse(localStorage.getItem(STORAGE_DELETED_ORDERS) || '[]')
             const next = Array.from(new Set([...saved.map(String), ...serverDel.map(String)]))
             localStorage.setItem(STORAGE_DELETED_ORDERS, JSON.stringify(next))
           } catch {}
         }
-        if (re.length) setRotaEdits(prev => {
-          const map = new Map()
-          re.forEach(edit => map.set(edit.id, edit))
-          prev.forEach(edit => map.set(edit.id, edit))
-          const merged = Array.from(map.values())
-          LS.set('thsm_rota_edits', merged)
-          return merged
-        })
-        if (o.length) {
+        if (Array.isArray(re) && re.length) {
+          setRotaEdits(prev => {
+            const map = new Map()
+            re.forEach(edit => map.set(edit.id, edit))
+            prev.forEach(edit => map.set(edit.id, edit))
+            const merged = Array.from(map.values())
+            LS.set('thsm_rota_edits', merged)
+            return merged
+          })
+        }
+        if (Array.isArray(o) && o.length) {
+          const toUpsertLocal = []
+          skipOrdersUploadRef.current = true
           setOrders(prev => {
             const del = new Set([
               ...(deletedOrderIdsRef.current ? Array.from(deletedOrderIdsRef.current).map(String) : []),
-              ...(serverDel ? serverDel.map(String) : [])
+              ...(Array.isArray(serverDel) ? serverDel.map(String) : [])
             ])
             const map = new Map()
-            // 1. Put all incoming remote orders in map (excluding deleted ones)
             o.forEach(ord => {
               if (ord && ord.id != null && !del.has(String(ord.id))) {
                 map.set(String(ord.id), ord)
               }
             })
 
-            // 2. Reconcile with local orders
             prev.forEach(localOrd => {
               if (!localOrd || localOrd.id == null) return
               const localIdStr = String(localOrd.id)
-              // If deleted, never restore!
               if (del.has(localIdStr)) return
 
               const remoteOrd = map.get(localIdStr)
               if (!remoteOrd) {
-                // If it is a pending unsynced local order, keep it; otherwise discard
                 let isPending = false
                 try {
                   const pending = JSON.parse(localStorage.getItem('thsm_pending_orders') || '[]')
-                  isPending = pending.some(p => String(p.id) === localIdStr)
+                  isPending = pending.some(pd => String(pd.id) === localIdStr)
                 } catch {}
                 if (localOrd.isLocal || localOrd._pendingSync || isPending) {
                   map.set(localIdStr, localOrd)
@@ -1698,7 +1734,6 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
               const localTime = Number(localOrd.lastModified || localOrd.updatedAt || localOrd.preApprovedAt || localOrd.createdAt || 0)
               const remoteTime = Number(remoteOrd.lastModified || remoteOrd.updatedAt || remoteOrd.preApprovedAt || remoteOrd.createdAt || 0)
 
-              // If local edits are newer or equal, keep local modifications and persist
               if (localTime >= remoteTime) {
                 const preserved = {
                   ...remoteOrd,
@@ -1714,7 +1749,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                 }
                 map.set(localIdStr, preserved)
                 if (localTime > remoteTime) {
-                  upsertOrder(preserved)
+                  toUpsertLocal.push(preserved)
                 }
               }
             })
@@ -1723,8 +1758,11 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
             LS.set(STORAGE_ORDERS, merged)
             return merged
           })
+          if (toUpsertLocal.length > 0) {
+            upsertOrders(toUpsertLocal).catch(() => {})
+          }
         }
-        if (f.length) {
+        if (Array.isArray(f) && f.length) {
           setFinancial(prev => {
             const map = new Map()
             prev.forEach(fin => map.set(fin.id, fin))
@@ -1734,7 +1772,7 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
             return merged
           })
         }
-        if (d.length) {
+        if (Array.isArray(d) && d.length) {
           setDespesas(prev => {
             const map = new Map()
             prev.forEach(des => map.set(des.id, des))
@@ -1744,35 +1782,46 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
             return merged
           })
         }
-        if (u.length) { LS.set('thsm_usuarios', u); setUsuarios(u) }
-        if (r.length) { setRotas(r) } else { fetchRotas() }
-        if (p && p.length) {
-          if (typeof refreshProducts === 'function') refreshProducts()
+        if (Array.isArray(u) && u.length) { LS.set('thsm_usuarios', u); setUsuarios(u) }
+        if (Array.isArray(r)) {
+          if (r.length) { setRotas(r) } else { fetchRotas() }
         }
-      }).catch(e => { console.error('syncAllForAdmin error:', e) })
-        .finally(() => {
-          isSyncing = false
-          setSyncingUsers(false)
-          setIsInitialSyncing(false)
-        })
+        if (Array.isArray(p) && p.length) {
+          if (typeof refreshProducts === 'function') refreshProducts(p)
+        }
+        if (serverTables) {
+          LS.set(SYNC_VERSIONS_KEY, serverTables)
+          if (serverTables.produtos) {
+            try { localStorage.setItem('thsm_cached_produtos_ver', serverTables.produtos) } catch {}
+          }
+        }
+      } catch (e) {
+        console.error('syncAllForAdmin error:', e)
+      } finally {
+        isSyncing = false
+        setSyncingUsers(false)
+        setIsInitialSyncing(false)
+      }
     }
 
     setSyncingUsers(true)
-    doSync()
+    doSync(false)
 
     let lastSyncTime = Date.now()
+    const isDataSaver = typeof navigator !== 'undefined' && navigator.connection?.saveData
     const pollInterval = setInterval(() => {
-      // Avoid draining high internet data when user is inactive or in another tab
+      if (isDataSaver) return
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-      if (Date.now() - lastSyncTime < 240000) return
+      if (Date.now() - lastSyncTime < 900000) return // 15 minutes interval
       lastSyncTime = Date.now()
-      doSync()
-    }, 300000) // 5 minutes interval
+      doSync(false)
+    }, 900000)
 
     const handleVisibilityChange = () => {
+      if (isDataSaver) return
       if (typeof document !== 'undefined' && document.visibilityState === 'visible' && Date.now() - lastSyncTime > 180000) {
         lastSyncTime = Date.now()
-        doSync()
+        doSync(false)
       }
     }
     if (typeof document !== 'undefined') {
@@ -5157,10 +5206,14 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
 
   const saveDespesa = (data) => {
     if (editingDespesa) {
-      setDespesas(prev => prev.map(d => d.id === editingDespesa.id ? { ...d, ...data } : d))
+      const updated = { ...editingDespesa, ...data }
+      setDespesas(prev => prev.map(d => d.id === editingDespesa.id ? updated : d))
+      upsertDespesas([updated])
       showToast('Despesa atualizada!')
     } else {
-      setDespesas(prev => [{ ...data, id: Date.now(), status: data.status || 'pendente', paidDate: data.status === 'pago' ? hoje() : null, createdAt: Date.now() }, ...prev])
+      const created = { ...data, id: Date.now(), status: data.status || 'pendente', paidDate: data.status === 'pago' ? hoje() : null, createdAt: Date.now() }
+      setDespesas(prev => [created, ...prev])
+      upsertDespesas([created])
       showToast('Despesa adicionada!')
     }
     setShowDespesaModal(false)
@@ -5168,13 +5221,19 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
   }
 
   const quitarDespesa = (id) => {
-    setDespesas(prev => prev.map(d => d.id === id ? { ...d, status: 'pago', paidDate: hoje() } : d))
+    const target = despesas.find(d => d.id === id)
+    if (target) {
+      const updated = { ...target, status: 'pago', paidDate: hoje() }
+      setDespesas(prev => prev.map(d => d.id === id ? updated : d))
+      upsertDespesas([updated])
+    }
     showToast('Despesa marcada como paga!')
   }
 
   const deleteDespesa = (id) => {
     if (!confirm('Excluir esta despesa?')) return
     setDespesas(prev => prev.filter(d => d.id !== id))
+    supabase.from('despesas').delete().eq('id', id).catch(() => {})
     showToast('Despesa excluída')
   }
 
@@ -9742,35 +9801,6 @@ export default function Admin({ produtos, refreshProducts, onVoltar }) {
                         <strong style={{ fontSize: '1.15rem', color: '#475569' }}>{formatPreco(totalVenda)}</strong>
                       </div>
                       <div style={{ background: 'white', padding: '0.55rem 0.65rem', borderRadius: '8px', border: '1px solid #fecdd3' }}>
-                        <span style={{ fontSize: '0.72rem', color: '#1e40af', fontWeight: 600, display: 'block' }}>Recebimento</span>
-                        <strong style={{ fontSize: '1.15rem', color: '#16a34a' }}>R$ 0,00</strong>
-                      </div>
-                    </div>
-
-                    <div style={{ background: 'white', borderRadius: '8px', border: '1px solid #fecdd3', padding: '0.65rem 0.75rem', marginBottom: '0.85rem' }}>
-                      <p style={{ fontSize: '0.78rem', fontWeight: 700, color: '#991b1b', margin: '0 0 0.5rem 0' }}>
-                        <i className="fa-solid fa-boxes-stacked"></i> Selecione as unidades caloteadas (perda) e devolvidas:
-                      </p>
-                      <div style={{ maxHeight: '240px', overflowY: 'auto' }}>
-                        {modalBase.map((i, idx) => {
-                          const key = i.id != null ? String(i.id) : (i.nome ? String(i.nome) : String(idx))
-                          const maxQty = Number(i.qty) || 0
-                          const userCaloteVal = deliveryCaloteQuantities[key] !== undefined ? deliveryCaloteQuantities[key] : maxQty
-                          const caloteQty = Math.max(0, Math.min(maxQty, Number(userCaloteVal) || 0))
-                          const devolvidoQty = Math.max(0, maxQty - caloteQty)
-                          const isAllLost = caloteQty === maxQty
-                          const isAllReturned = caloteQty === 0
-
-                          const currentCost = deliveryItemCosts[key] !== undefined ? deliveryItemCosts[key] : (i.preco_custo ?? (getItemCost(i, produtosAtuais) || ''))
-                          const currentCostNum = Number(String(currentCost).replace(',', '.')) || 0
-                          const currentPrice = deliveryItemPrices[key] !== undefined ? deliveryItemPrices[key] : (i.preco ?? '')
-                          const currentPriceNum = Number(String(currentPrice).replace(',', '.')) || 0
-
-                          return (
-                            <div key={key} style={{ padding: '0.55rem 0.4rem', borderBottom: '1px solid #fee2e2', background: isAllReturned ? '#f0fdf4' : 'transparent', borderRadius: '6px', marginBottom: '0.35rem' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem', flexWrap: 'wrap', gap: '0.3rem' }}>
-                                <div>
-                                  <strong style={{ fontSize: '0.84rem', color: isAllReturned ? '#166534' : '#1e293b' }}>{i.nome}</strong>
                                   <span style={{ fontSize: '0.74rem', color: 'var(--admin-text-sec)', marginLeft: '0.35rem' }}>(Total entregue: {maxQty} un)</span>
                                 </div>
                                 <div>
